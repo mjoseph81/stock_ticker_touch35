@@ -48,7 +48,7 @@ static const uint32_t screenHeight = 320;
 static lv_disp_draw_buf_t draw_buf;
 static lv_color_t buf[screenWidth * 4]; // 4-line buffer for ESP32-WROOM SRAM stability
 
-// Dark Slate Theme Palette (matching weather_touch_display)
+// Dark Slate Theme Palette
 #define COL_BG        lv_color_hex(0x0f172a)
 #define COL_CARD      lv_color_hex(0x1e293b)
 #define COL_BORDER    lv_color_hex(0x334155)
@@ -164,6 +164,10 @@ void my_disp_flush(lv_disp_drv_t *d, const lv_area_t *a, lv_color_t *c) {
 }
 
 void my_touchpad_read(lv_indev_drv_t *indev_driver, lv_indev_data_t *data) {
+  static bool wasPressed = false;
+  static int16_t lastX = 0;
+  static int16_t lastY = 0;
+
   data->state = LV_INDEV_STATE_REL;
 
   Wire.beginTransmission(0x38);
@@ -190,6 +194,22 @@ void my_touchpad_read(lv_indev_drv_t *indev_driver, lv_indev_data_t *data) {
         data->point.x = final_x;
         data->point.y = final_y;
         data->state   = LV_INDEV_STATE_PR;
+        wasPressed    = true;
+        lastX         = final_x;
+        lastY         = final_y;
+        return;
+      }
+    }
+  }
+
+  // Finger lifted: check top-right button hit zones directly (bypassing LVGL overlay/padding)
+  if (wasPressed) {
+    wasPressed = false;
+    if (lastY <= 48) {
+      if (lastX >= 402) {
+        manualPageStepRequested = true;
+      } else if (lastX >= 324 && lastX < 402) {
+        setupModeRequested = true;
       }
     }
   }
@@ -231,19 +251,6 @@ void advanceToNextPage() {
   currentPage++;
   if (currentPage >= total || currentPage < 0) {
     currentPage = 0;
-  }
-}
-
-// Touch event callbacks for on-screen buttons
-static void next_page_btn_cb(lv_event_t *e) {
-  if (lv_event_get_code(e) == LV_EVENT_CLICKED) {
-    manualPageStepRequested = true;
-  }
-}
-
-static void setup_btn_cb(lv_event_t *e) {
-  if (lv_event_get_code(e) == LV_EVENT_CLICKED) {
-    setupModeRequested = true;
   }
 }
 
@@ -610,54 +617,54 @@ lv_obj_t* createSparkline(lv_obj_t *parent, int w, int h, lv_chart_series_t **ou
 void setup_ui() {
   lv_obj_t *scr = lv_scr_act();
   lv_obj_set_style_bg_color(scr, COL_BG, 0);
-  lv_obj_set_style_pad_all(scr, 6, 0);
+  lv_obj_set_style_pad_all(scr, 0, 0); // Zero padding so (0,0)-(479,319) matches raw touch coords 1:1
   lv_obj_clear_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
 
-  // --- Top Header Bar (y: 0..24) ---
+  // --- Top Header Bar (y: 4..38) ---
   lbl_header_status = lv_label_create(scr);
   lv_label_set_text(lbl_header_status, "STARTING...");
   lv_obj_set_style_text_color(lbl_header_status, COL_TEXT, 0);
-  lv_obj_set_style_text_font(lbl_header_status, &lv_font_montserrat_14, 0);
-  lv_obj_align(lbl_header_status, LV_ALIGN_TOP_LEFT, 2, 2);
-
-  // Compact touch buttons in top-right header: [SETUP] [NEXT] + Page/IP
-  lv_obj_t *btn_next = lv_btn_create(scr);
-  lv_obj_set_size(btn_next, 52, 22);
-  lv_obj_align(btn_next, LV_ALIGN_TOP_RIGHT, -2, 0);
-  lv_obj_add_event_cb(btn_next, next_page_btn_cb, LV_EVENT_CLICKED, NULL);
-  lv_obj_set_style_bg_color(btn_next, COL_BORDER, 0);
-  lv_obj_set_style_radius(btn_next, 4, 0);
-  lv_obj_set_style_pad_all(btn_next, 0, 0);
-
-  lv_obj_t *lbl_next = lv_label_create(btn_next);
-  lv_label_set_text(lbl_next, "NEXT");
-  lv_obj_set_style_text_font(lbl_next, &lv_font_montserrat_12, 0);
-  lv_obj_center(lbl_next);
-
-  lv_obj_t *btn_setup = lv_btn_create(scr);
-  lv_obj_set_size(btn_setup, 54, 22);
-  lv_obj_align(btn_setup, LV_ALIGN_TOP_RIGHT, -58, 0);
-  lv_obj_add_event_cb(btn_setup, setup_btn_cb, LV_EVENT_CLICKED, NULL);
-  lv_obj_set_style_bg_color(btn_setup, lv_color_hex(0x1d4ed8), 0);
-  lv_obj_set_style_radius(btn_setup, 4, 0);
-  lv_obj_set_style_pad_all(btn_setup, 0, 0);
-
-  lv_obj_t *lbl_setup = lv_label_create(btn_setup);
-  lv_label_set_text(lbl_setup, "SETUP");
-  lv_obj_set_style_text_font(lbl_setup, &lv_font_montserrat_12, 0);
-  lv_obj_center(lbl_setup);
+  lv_obj_set_style_text_font(lbl_header_status, &lv_font_montserrat_12, 0);
+  lv_obj_set_pos(lbl_header_status, 8, 12);
 
   lbl_header_ip = lv_label_create(scr);
   lv_label_set_text(lbl_header_ip, "P1/1");
   lv_obj_set_style_text_color(lbl_header_ip, COL_MUTED, 0);
   lv_obj_set_style_text_font(lbl_header_ip, &lv_font_montserrat_12, 0);
-  lv_obj_align(lbl_header_ip, LV_ALIGN_TOP_RIGHT, -118, 4);
+  lv_obj_set_pos(lbl_header_ip, 156, 12);
 
-  // --- Two Pinned Index Cards: DJI & NASDAQ (y: 26..126) ---
+  // Visual touch buttons aligned to direct hit-zones in my_touchpad_read():
+  // SETUP zone: x = 324..401, y = 0..48
+  // NEXT zone:  x = 402..479, y = 0..48
+  lv_obj_t *btn_setup = lv_btn_create(scr);
+  lv_obj_set_size(btn_setup, 70, 32);
+  lv_obj_set_pos(btn_setup, 328, 5);
+  lv_obj_set_style_bg_color(btn_setup, lv_color_hex(0x1d4ed8), 0);
+  lv_obj_set_style_radius(btn_setup, 5, 0);
+  lv_obj_set_style_pad_all(btn_setup, 0, 0);
+
+  lv_obj_t *lbl_setup = lv_label_create(btn_setup);
+  lv_label_set_text(lbl_setup, "SETUP");
+  lv_obj_set_style_text_font(lbl_setup, &lv_font_montserrat_14, 0);
+  lv_obj_center(lbl_setup);
+
+  lv_obj_t *btn_next = lv_btn_create(scr);
+  lv_obj_set_size(btn_next, 70, 32);
+  lv_obj_set_pos(btn_next, 404, 5);
+  lv_obj_set_style_bg_color(btn_next, COL_BORDER, 0);
+  lv_obj_set_style_radius(btn_next, 5, 0);
+  lv_obj_set_style_pad_all(btn_next, 0, 0);
+
+  lv_obj_t *lbl_next = lv_label_create(btn_next);
+  lv_label_set_text(lbl_next, "NEXT");
+  lv_obj_set_style_text_font(lbl_next, &lv_font_montserrat_14, 0);
+  lv_obj_center(lbl_next);
+
+  // --- Two Pinned Index Cards: DJI & NASDAQ (y: 42..136) ---
   for (int i = 0; i < 2; i++) {
     lv_obj_t *card = lv_obj_create(scr);
-    lv_obj_set_size(card, 229, 100);
-    lv_obj_set_pos(card, (i == 0) ? 2 : 237, 26);
+    lv_obj_set_size(card, 230, 94);
+    lv_obj_set_pos(card, (i == 0) ? 6 : 244, 42);
     lv_obj_set_style_bg_color(card, COL_CARD, 0);
     lv_obj_set_style_border_color(card, COL_BORDER, 0);
     lv_obj_set_style_border_width(card, 1, 0);
@@ -681,25 +688,25 @@ void setup_ui() {
     lv_label_set_text(lbl_idx_price[i], "Loading...");
     lv_obj_set_style_text_color(lbl_idx_price[i], COL_TEXT, 0);
     lv_obj_set_style_text_font(lbl_idx_price[i], &lv_font_montserrat_20, 0);
-    lv_obj_align(lbl_idx_price[i], LV_ALIGN_TOP_LEFT, 0, 20);
+    lv_obj_align(lbl_idx_price[i], LV_ALIGN_TOP_LEFT, 0, 18);
 
-    chart_idx[i] = createSparkline(card, 215, 38, &ser_idx[i]);
+    chart_idx[i] = createSparkline(card, 216, 34, &ser_idx[i]);
     lv_obj_align(chart_idx[i], LV_ALIGN_BOTTOM_MID, 0, 0);
   }
 
-  // --- Watchlist Divider (y: 130) ---
+  // --- Watchlist Divider (y: 140) ---
   lv_obj_t *divLine = lv_obj_create(scr);
-  lv_obj_set_size(divLine, 464, 2);
+  lv_obj_set_size(divLine, 468, 2);
   lv_obj_set_style_bg_color(divLine, COL_BORDER, 0);
   lv_obj_set_style_border_width(divLine, 0, 0);
-  lv_obj_set_pos(divLine, 2, 130);
+  lv_obj_set_pos(divLine, 6, 140);
 
-  // --- 4 Visible Watchlist Rows (464px wide x 40px tall) ---
+  // --- 4 Visible Watchlist Rows (468px wide x 39px tall) ---
   for (int i = 0; i < ROWS_PER_PAGE; i++) {
-    int yPos = 136 + (i * 43);
+    int yPos = 146 + (i * 42);
     row_watch[i] = lv_obj_create(scr);
-    lv_obj_set_size(row_watch[i], 464, 40);
-    lv_obj_set_pos(row_watch[i], 2, yPos);
+    lv_obj_set_size(row_watch[i], 468, 39);
+    lv_obj_set_pos(row_watch[i], 6, yPos);
     lv_obj_set_style_bg_color(row_watch[i], COL_CARD, 0);
     lv_obj_set_style_border_color(row_watch[i], COL_BORDER, 0);
     lv_obj_set_style_border_width(row_watch[i], 1, 0);
@@ -726,13 +733,13 @@ void setup_ui() {
     lv_obj_set_style_text_font(lbl_watch_chg[i], &lv_font_montserrat_14, 0);
     lv_obj_align(lbl_watch_chg[i], LV_ALIGN_LEFT_MID, 168, 0);
 
-    chart_watch[i] = createSparkline(row_watch[i], 112, 30, &ser_watch[i]);
+    chart_watch[i] = createSparkline(row_watch[i], 112, 29, &ser_watch[i]);
     lv_obj_align(chart_watch[i], LV_ALIGN_RIGHT_MID, 0, 0);
   }
 
   // --- Full-Screen Overlay for Boot / Setup Mode ---
   overlay_box = lv_obj_create(scr);
-  lv_obj_set_size(overlay_box, 464, 304);
+  lv_obj_set_size(overlay_box, 468, 308);
   lv_obj_align(overlay_box, LV_ALIGN_CENTER, 0, 0);
   lv_obj_set_style_bg_color(overlay_box, COL_CARD, 0);
   lv_obj_set_style_border_color(overlay_box, COL_BORDER, 0);
@@ -874,7 +881,7 @@ void setup() {
   idxQuotes[1].label  = "NASDAQ";
   parseWatchSymbols();
 
-  // 2. HARDWARE (I2C & TCA9554 — matching weather_touch_display)
+  // 2. HARDWARE (I2C & TCA9554)
   Wire.begin(SDA_PIN, SCL_PIN, 100000);
   if (TCA.begin()) {
     TCA.pinMode1(0, OUTPUT); // LCD Power
