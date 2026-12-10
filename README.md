@@ -21,7 +21,7 @@ A real-time stock market dashboard for the **Waveshare ESP32-Touch-LCD-3.5-NE** 
 
 ## Hardware & Pinout
 
-- **Board:** Waveshare ESP32-Touch-LCD-3.5-NE (ESP32-WROOM, ST7796 `480 × 320` SPI LCD, FT6336U I2C Capacitive Touch, TCA9554 I2C I/O Expander)
+- **Board:** Waveshare ESP32-Touch-LCD-3.5-NE (ESP32-WROOM, 16MB Flash, ST7796 `480 × 320` SPI LCD, FT6336U I2C Capacitive Touch, TCA9554 I2C I/O Expander)
 
 | Interface | Signal / Function | GPIO / Address |
 | :--- | :--- | :--- |
@@ -36,8 +36,8 @@ A real-time stock market dashboard for the **Waveshare ESP32-Touch-LCD-3.5-NE** 
 ## Arduino IDE Settings
 
 - **Board:** `ESP32 Dev Module`
-- **Flash Size:** `4MB (32Mb)` (or matching module flash)
-- **Partition Scheme:** `Default 4MB with spiffs` (or `Minimal SPIFFS`)
+- **Flash Size:** `16MB (128Mb)`
+- **Partition Scheme:** `16M Flash (3MB APP/9.9MB FATFS)` *(or `16M Flash (2MB APP/12.5MB FATFS)`)*
 - **PSRAM:** `Disabled` (uses a memory-safe 4-line LVGL draw buffer in internal SRAM)
 - **Upload Speed:** `921600`
 
