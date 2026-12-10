@@ -78,6 +78,7 @@ struct QuoteData {
   String label;
   double price = 0.0;
   double prevClose = 0.0;
+  double valChange = 0.0;
   double pctChange = 0.0;
   bool valid = false;
   static const int MAX_PTS = 85; // Covers full 6.5-hour session at 5m intervals + prevClose
@@ -112,6 +113,16 @@ String formatWithCommas(double val, bool dollarPrefix) {
   String prefix = (val < 0 ? "-" : "");
   if (dollarPrefix) prefix += "$";
   return prefix + formattedInt + decPart;
+}
+
+String formatChangePair(double valChg, double pctChg, bool dollarPrefix) {
+  const char* sign = (valChg >= 0.0) ? "+" : "-";
+  char valPart[24];
+  snprintf(valPart, sizeof(valPart), "%s%s%.2f", sign, dollarPrefix ? "$" : "", fabs(valChg));
+
+  char fullBuf[40];
+  snprintf(fullBuf, sizeof(fullBuf), "%s (%s%.2f%%)", valPart, (pctChg >= 0.0) ? "+" : "", pctChg);
+  return String(fullBuf);
 }
 
 // ================= LVGL -> ST7305 RLCD FLUSH CALLBACK =================
@@ -441,8 +452,10 @@ bool fetchYahooQuote(QuoteData &q) {
   q.price     = result["meta"]["regularMarketPrice"] | 0.0;
   q.prevClose = result["meta"]["chartPreviousClose"] | q.price;
   if (q.prevClose > 0.0) {
-    q.pctChange = ((q.price - q.prevClose) / q.prevClose) * 100.0;
+    q.valChange = q.price - q.prevClose;
+    q.pctChange = (q.valChange / q.prevClose) * 100.0;
   } else {
+    q.valChange = 0.0;
     q.pctChange = 0.0;
   }
 
@@ -493,7 +506,6 @@ bool fetchYahooQuote(QuoteData &q) {
 
 // ================= MARKET STATUS HELPER =================
 String getMarketStatusLabel(const struct tm &t) {
-  // tm_wday: 0 = Sunday, 6 = Saturday
   if (t.tm_wday == 0 || t.tm_wday == 6) {
     return "CLOSED";
   }
@@ -563,28 +575,29 @@ void buildUI() {
     lv_obj_set_style_border_color(card, lv_color_black(), 0);
     lv_obj_set_style_border_width(card, 2, 0);
     lv_obj_set_style_radius(card, 4, 0);
-    lv_obj_set_style_pad_all(card, 6, 0);
+    lv_obj_set_style_pad_all(card, 5, 0);
     lv_obj_clear_flag(card, LV_OBJ_FLAG_SCROLLABLE);
 
     lbl_idx_name[i] = lv_label_create(card);
     lv_label_set_text(lbl_idx_name[i], (i == 0) ? "DJI" : "NASDAQ");
     lv_obj_set_style_text_color(lbl_idx_name[i], lv_color_black(), 0);
-    lv_obj_set_style_text_font(lbl_idx_name[i], &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_font(lbl_idx_name[i], &lv_font_montserrat_14, 0);
     lv_obj_align(lbl_idx_name[i], LV_ALIGN_TOP_LEFT, 0, 0);
 
+    // Combined point + % change at top-right (e.g., "+215.40 (+0.49%)")
     lbl_idx_chg[i] = lv_label_create(card);
-    lv_label_set_text(lbl_idx_chg[i], "--%");
+    lv_label_set_text(lbl_idx_chg[i], "-- (--%)");
     lv_obj_set_style_text_color(lbl_idx_chg[i], lv_color_black(), 0);
-    lv_obj_set_style_text_font(lbl_idx_chg[i], &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_font(lbl_idx_chg[i], &lv_font_montserrat_12, 0);
     lv_obj_align(lbl_idx_chg[i], LV_ALIGN_TOP_RIGHT, 0, 1);
 
     lbl_idx_price[i] = lv_label_create(card);
     lv_label_set_text(lbl_idx_price[i], "Loading...");
     lv_obj_set_style_text_color(lbl_idx_price[i], lv_color_black(), 0);
     lv_obj_set_style_text_font(lbl_idx_price[i], &lv_font_montserrat_20, 0);
-    lv_obj_align(lbl_idx_price[i], LV_ALIGN_TOP_LEFT, 0, 22);
+    lv_obj_align(lbl_idx_price[i], LV_ALIGN_TOP_LEFT, 0, 21);
 
-    chart_idx[i] = createSparkline(card, 172, 34, &ser_idx[i]);
+    chart_idx[i] = createSparkline(card, 174, 34, &ser_idx[i]);
     lv_obj_align(chart_idx[i], LV_ALIGN_BOTTOM_MID, 0, 0);
   }
 
@@ -605,29 +618,33 @@ void buildUI() {
     lv_obj_set_style_border_color(row_watch[i], lv_color_black(), 0);
     lv_obj_set_style_border_width(row_watch[i], 1, 0);
     lv_obj_set_style_radius(row_watch[i], 3, 0);
-    lv_obj_set_style_pad_hor(row_watch[i], 6, 0);
+    lv_obj_set_style_pad_hor(row_watch[i], 5, 0);
     lv_obj_set_style_pad_ver(row_watch[i], 2, 0);
     lv_obj_clear_flag(row_watch[i], LV_OBJ_FLAG_SCROLLABLE);
 
+    // Column 1: Ticker Symbol (x: 0..60)
     lbl_watch_sym[i] = lv_label_create(row_watch[i]);
     lv_label_set_text(lbl_watch_sym[i], "---");
     lv_obj_set_style_text_color(lbl_watch_sym[i], lv_color_black(), 0);
     lv_obj_set_style_text_font(lbl_watch_sym[i], &lv_font_montserrat_16, 0);
     lv_obj_align(lbl_watch_sym[i], LV_ALIGN_LEFT_MID, 0, 0);
 
+    // Column 2: Price (x: 62..138)
     lbl_watch_price[i] = lv_label_create(row_watch[i]);
     lv_label_set_text(lbl_watch_price[i], "$--.--");
     lv_obj_set_style_text_color(lbl_watch_price[i], lv_color_black(), 0);
-    lv_obj_set_style_text_font(lbl_watch_price[i], &lv_font_montserrat_16, 0);
-    lv_obj_align(lbl_watch_price[i], LV_ALIGN_LEFT_MID, 76, 0);
+    lv_obj_set_style_text_font(lbl_watch_price[i], &lv_font_montserrat_14, 0);
+    lv_obj_align(lbl_watch_price[i], LV_ALIGN_LEFT_MID, 62, 0);
 
+    // Column 3: Value Change + % Change (x: 140..278, e.g., "+$3.42 (+1.85%)")
     lbl_watch_chg[i] = lv_label_create(row_watch[i]);
-    lv_label_set_text(lbl_watch_chg[i], "--%");
+    lv_label_set_text(lbl_watch_chg[i], "-- (--%)");
     lv_obj_set_style_text_color(lbl_watch_chg[i], lv_color_black(), 0);
-    lv_obj_set_style_text_font(lbl_watch_chg[i], &lv_font_montserrat_14, 0);
-    lv_obj_align(lbl_watch_chg[i], LV_ALIGN_LEFT_MID, 178, 0);
+    lv_obj_set_style_text_font(lbl_watch_chg[i], &lv_font_montserrat_12, 0);
+    lv_obj_align(lbl_watch_chg[i], LV_ALIGN_LEFT_MID, 140, 0);
 
-    chart_watch[i] = createSparkline(row_watch[i], 105, 28, &ser_watch[i]);
+    // Column 4: Sparkline (right-aligned, 86px wide)
+    chart_watch[i] = createSparkline(row_watch[i], 86, 28, &ser_watch[i]);
     lv_obj_align(chart_watch[i], LV_ALIGN_RIGHT_MID, 0, 0);
   }
 
@@ -679,16 +696,14 @@ void renderCurrentDashboardPage() {
            modeTag, currentPage + 1, totalPages, WiFi.localIP().toString().c_str());
   lv_label_set_text(lbl_header_ip, rightHeader);
 
-  // Update DJI & NASDAQ cards with comma formatting
+  // Update DJI & NASDAQ cards with comma formatting + point/percent change
   for (int i = 0; i < 2; i++) {
     if (idxQuotes[i].valid) {
       String priceStr = formatWithCommas(idxQuotes[i].price, false);
-      char chgBuf[24];
-      const char* arrow = (idxQuotes[i].pctChange >= 0) ? "+" : "";
-      snprintf(chgBuf, sizeof(chgBuf), "%s%.2f%%", arrow, idxQuotes[i].pctChange);
+      String chgStr   = formatChangePair(idxQuotes[i].valChange, idxQuotes[i].pctChange, false);
 
       lv_label_set_text(lbl_idx_price[i], priceStr.c_str());
-      lv_label_set_text(lbl_idx_chg[i], chgBuf);
+      lv_label_set_text(lbl_idx_chg[i], chgStr.c_str());
       applySeriesPoints(chart_idx[i], ser_idx[i], idxQuotes[i]);
     }
   }
@@ -703,12 +718,10 @@ void renderCurrentDashboardPage() {
 
       if (watchQuotes[stockIdx].valid) {
         String priceStr = formatWithCommas(watchQuotes[stockIdx].price, true);
-        char chgBuf[24];
-        const char* arrow = (watchQuotes[stockIdx].pctChange >= 0) ? "+" : "";
-        snprintf(chgBuf, sizeof(chgBuf), "%s%.2f%%", arrow, watchQuotes[stockIdx].pctChange);
+        String chgStr   = formatChangePair(watchQuotes[stockIdx].valChange, watchQuotes[stockIdx].pctChange, true);
 
         lv_label_set_text(lbl_watch_price[row], priceStr.c_str());
-        lv_label_set_text(lbl_watch_chg[row], chgBuf);
+        lv_label_set_text(lbl_watch_chg[row], chgStr.c_str());
         applySeriesPoints(chart_watch[row], ser_watch[row], watchQuotes[stockIdx]);
       } else {
         lv_label_set_text(lbl_watch_price[row], "ERR");
