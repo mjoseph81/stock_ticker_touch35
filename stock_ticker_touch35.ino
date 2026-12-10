@@ -38,9 +38,19 @@ String cfg_ssid      = "";
 String cfg_pass      = "";
 String cfg_tz        = DEFAULT_TZ;
 String cfg_symbols   = "AAPL,NVDA,MSFT,TSLA,AMZN,GOOGL,META,AMD";
-int    cfg_refresh   = 30; // Quote fetch interval in seconds (5, 10, 30, or 60)
-int    cfg_cycle_sec = 15; // Auto-cycle interval in seconds (0 = manual only)
+int    cfg_refresh   = 30;  // Quote fetch interval in seconds (5, 10, 30, or 60)
+int    cfg_cycle_sec = 15;  // Auto-cycle interval in seconds (0 = manual only)
+int    cfg_dim_sec   = 60;  // Screen dim timeout in seconds (0 = never dim)
+int    cfg_off_sec   = 300; // Screen off timeout in seconds (only active before 7 AM & after 5 PM)
 String scannedSsidOptions = "";
+
+// ================= BACKLIGHT & TIMEOUT STATE =================
+const uint8_t BRIGHTNESS_FULL = 255;
+const uint8_t BRIGHTNESS_DIM  = 20;
+
+unsigned long lastUserActivityMs = 0;
+bool is_dimmed = false;
+bool is_off    = false;
 
 // ================= MEMORY-SAFE LVGL BUFFERS (480x320 WROOM) =================
 static const uint32_t screenWidth  = 480;
@@ -110,14 +120,94 @@ QuoteData idxQuotes[2];
 QuoteData watchQuotes[MAX_WATCH];
 int watchCount = 0;
 
-// ================= BACKLIGHT HELPERS =================
-void setup_backlight() {
-  ledcAttach(PWM_PIN, PWM_FREQ, PWM_RES);
-  ledcWrite(PWM_PIN, 255);
+// ================= BACKLIGHT & TIMEOUT HELPERS =================
+void set_brightness(uint8_t b) {
+  ledcWrite(PWM_PIN, b);
 }
 
-void set_brightness(int b) {
-  ledcWrite(PWM_PIN, b);
+void wakeScreenIfNeeded(bool forceRedraw = false) {
+  lastUserActivityMs = millis();
+  lv_disp_trig_activity(NULL);
+
+  if (is_off || is_dimmed) {
+    set_brightness(BRIGHTNESS_FULL);
+    is_off    = false;
+    is_dimmed = false;
+    if (forceRedraw) {
+      lv_obj_invalidate(lv_scr_act());
+    }
+  }
+}
+
+void setup_backlight() {
+  ledcAttach(PWM_PIN, PWM_FREQ, PWM_RES);
+  set_brightness(BRIGHTNESS_FULL);
+  lastUserActivityMs = millis();
+}
+
+// Returns true before 7:00 AM (hour < 7) or at/after 5:00 PM (hour >= 17)
+bool isNightOffWindow() {
+  struct tm timeinfo;
+  if (!getLocalTime(&timeinfo, 10)) {
+    return false; // If NTP hasn't synced yet, never turn the screen completely off
+  }
+  return (timeinfo.tm_hour < 7 || timeinfo.tm_hour >= 17);
+}
+
+void handle_screen_timeout() {
+  if (!firstPollDone) return;
+
+  unsigned long inactiveMs = millis() - lastUserActivityMs;
+  bool allowScreenOff = isNightOffWindow();
+
+  unsigned long dimLimitMs = (cfg_dim_sec > 0) ? ((unsigned long)cfg_dim_sec * 1000UL) : 0;
+  unsigned long offLimitMs = (cfg_off_sec > 0) ? ((unsigned long)cfg_off_sec * 1000UL) : 0;
+
+  // Ensure off timeout is never shorter than dim timeout if both are enabled
+  if (dimLimitMs > 0 && offLimitMs > 0 && offLimitMs <= dimLimitMs) {
+    offLimitMs = dimLimitMs + 30000UL;
+  }
+
+  // 1. Night window (before 7:00 AM or after 5:00 PM): allow turning screen OFF
+  if (allowScreenOff && offLimitMs > 0 && inactiveMs >= offLimitMs) {
+    if (!is_off) {
+      set_brightness(0);
+      is_off    = true;
+      is_dimmed = true;
+    }
+    return;
+  }
+
+  // If 7:00 AM just arrived while screen was OFF, bring it up to dimmed or full state
+  if (!allowScreenOff && is_off) {
+    is_off = false;
+    if (dimLimitMs > 0 && inactiveMs >= dimLimitMs) {
+      set_brightness(BRIGHTNESS_DIM);
+      is_dimmed = true;
+    } else {
+      set_brightness(BRIGHTNESS_FULL);
+      is_dimmed = false;
+    }
+    lv_obj_invalidate(lv_scr_act());
+    return;
+  }
+
+  // 2. Dim after configurable inactivity (applies both daytime and nighttime)
+  if (dimLimitMs > 0 && inactiveMs >= dimLimitMs) {
+    if (!is_dimmed && !is_off) {
+      set_brightness(BRIGHTNESS_DIM);
+      is_dimmed = true;
+    }
+    return;
+  }
+
+  // 3. Active window: ensure full brightness
+  if (is_dimmed || is_off) {
+    set_brightness(BRIGHTNESS_FULL);
+    is_dimmed = false;
+    is_off    = false;
+    lv_obj_invalidate(lv_scr_act());
+  }
 }
 
 // ================= NUMBER FORMATTING WITH COMMAS =================
@@ -164,9 +254,10 @@ void my_disp_flush(lv_disp_drv_t *d, const lv_area_t *a, lv_color_t *c) {
 }
 
 void my_touchpad_read(lv_indev_drv_t *indev_driver, lv_indev_data_t *data) {
-  static bool wasPressed = false;
-  static int16_t lastX = 0;
-  static int16_t lastY = 0;
+  static bool wasPressed     = false;
+  static bool wokeOnThisTouch = false;
+  static int16_t lastX       = 0;
+  static int16_t lastY       = 0;
 
   data->state = LV_INDEV_STATE_REL;
 
@@ -191,6 +282,14 @@ void my_touchpad_read(lv_indev_drv_t *indev_driver, lv_indev_data_t *data) {
       int16_t final_y = 320 - raw_x;
 
       if (final_x >= 0 && final_x < 480 && final_y >= 0 && final_y < 320) {
+        if (!wasPressed) {
+          // If the screen was dimmed or off, wake it first and consume this initial wake touch
+          wokeOnThisTouch = (is_dimmed || is_off);
+          wakeScreenIfNeeded(true);
+        } else {
+          lastUserActivityMs = millis();
+        }
+
         data->point.x = final_x;
         data->point.y = final_y;
         data->state   = LV_INDEV_STATE_PR;
@@ -202,16 +301,17 @@ void my_touchpad_read(lv_indev_drv_t *indev_driver, lv_indev_data_t *data) {
     }
   }
 
-  // Finger lifted: check top-right button hit zones directly (bypassing LVGL overlay/padding)
+  // Finger lifted: trigger button actions only if screen was already awake when tapped
   if (wasPressed) {
     wasPressed = false;
-    if (lastY <= 48) {
+    if (!wokeOnThisTouch && lastY <= 48) {
       if (lastX >= 402) {
         manualPageStepRequested = true;
       } else if (lastX >= 324 && lastX < 402) {
         setupModeRequested = true;
       }
     }
+    wokeOnThisTouch = false;
   }
 }
 
@@ -222,6 +322,7 @@ void renderScreenNow() {
 }
 
 void showOverlay(const String& title, const String& body) {
+  wakeScreenIfNeeded(false);
   lv_label_set_text(lbl_overlay_title, title.c_str());
   lv_label_set_text(lbl_overlay_body, body.c_str());
   lv_obj_clear_flag(overlay_box, LV_OBJ_FLAG_HIDDEN);
@@ -353,6 +454,24 @@ String buildConfigHtml(bool includeWifiScan) {
   html += "<option value=\"60\"" + String(cfg_refresh == 60 ? " selected" : "") + ">Every 60 seconds</option>";
   html += "</select>";
 
+  html += "<label>Screen Dim After Inactivity</label><select name=\"dim_sec\">";
+  html += "<option value=\"0\""   + String(cfg_dim_sec == 0   ? " selected" : "") + ">Off (Always full brightness)</option>";
+  html += "<option value=\"15\""  + String(cfg_dim_sec == 15  ? " selected" : "") + ">15 seconds</option>";
+  html += "<option value=\"30\""  + String(cfg_dim_sec == 30  ? " selected" : "") + ">30 seconds</option>";
+  html += "<option value=\"60\""  + String(cfg_dim_sec == 60  ? " selected" : "") + ">1 minute</option>";
+  html += "<option value=\"120\"" + String(cfg_dim_sec == 120 ? " selected" : "") + ">2 minutes</option>";
+  html += "<option value=\"300\"" + String(cfg_dim_sec == 300 ? " selected" : "") + ">5 minutes</option>";
+  html += "</select>";
+
+  html += "<label>Screen Off After Inactivity (Before 7 AM &amp; After 5 PM)</label><select name=\"off_sec\">";
+  html += "<option value=\"0\""   + String(cfg_off_sec == 0   ? " selected" : "") + ">Never turn off (Dim only)</option>";
+  html += "<option value=\"60\""  + String(cfg_off_sec == 60  ? " selected" : "") + ">1 minute</option>";
+  html += "<option value=\"120\"" + String(cfg_off_sec == 120 ? " selected" : "") + ">2 minutes</option>";
+  html += "<option value=\"300\"" + String(cfg_off_sec == 300 ? " selected" : "") + ">5 minutes</option>";
+  html += "<option value=\"600\"" + String(cfg_off_sec == 600 ? " selected" : "") + ">10 minutes</option>";
+  html += "</select>";
+  html += "<div class=\"hint\">Between 7:00 AM and 5:00 PM, the display only dims and stays readable.</div>";
+
   html += "<label>Timezone</label><select name=\"tz\">";
   html += "<option value=\"EST5EDT,M3.2.0,M11.1.0\"" + String(cfg_tz == "EST5EDT,M3.2.0,M11.1.0" ? " selected" : "") + ">US Eastern (EST/EDT)</option>";
   html += "<option value=\"CST6CDT,M3.2.0,M11.1.0\"" + String(cfg_tz == "CST6CDT,M3.2.0,M11.1.0" ? " selected" : "") + ">US Central (CST/CDT)</option>";
@@ -388,9 +507,13 @@ void handleSave() {
     String newSyms  = server.arg("symbols");
     int newRefresh  = server.arg("refresh").toInt();
     int newCycleSec = server.arg("cycle_sec").toInt();
+    int newDimSec   = server.arg("dim_sec").toInt();
+    int newOffSec   = server.arg("off_sec").toInt();
 
-    if (newRefresh < 5) newRefresh = 30;
+    if (newRefresh < 5)  newRefresh = 30;
     if (newCycleSec < 0) newCycleSec = 0;
+    if (newDimSec < 0)   newDimSec = 0;
+    if (newOffSec < 0)   newOffSec = 0;
 
     newSyms.toUpperCase();
     newSyms.replace(" ", "");
@@ -403,6 +526,8 @@ void handleSave() {
     prefs.putString("symbols", newSyms);
     prefs.putInt("refresh", newRefresh);
     prefs.putInt("cycle_sec", newCycleSec);
+    prefs.putInt("dim_sec", newDimSec);
+    prefs.putInt("off_sec", newOffSec);
     if (newTz.length() > 0) {
       prefs.putString("tz", newTz);
     }
@@ -421,6 +546,7 @@ void handleSave() {
 }
 
 void enterConfigMode() {
+  wakeScreenIfNeeded(false);
   Serial.println("[CFG] Scanning Wi-Fi networks...");
   showOverlay("SETUP MODE", "Scanning nearby Wi-Fi networks...\nPlease wait...");
 
@@ -617,7 +743,7 @@ lv_obj_t* createSparkline(lv_obj_t *parent, int w, int h, lv_chart_series_t **ou
 void setup_ui() {
   lv_obj_t *scr = lv_scr_act();
   lv_obj_set_style_bg_color(scr, COL_BG, 0);
-  lv_obj_set_style_pad_all(scr, 0, 0); // Zero padding so (0,0)-(479,319) matches raw touch coords 1:1
+  lv_obj_set_style_pad_all(scr, 0, 0);
   lv_obj_clear_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
 
   // --- Top Header Bar (y: 4..38) ---
@@ -873,6 +999,8 @@ void setup() {
   cfg_symbols   = prefs.getString("symbols", "AAPL,NVDA,MSFT,TSLA,AMZN,GOOGL,META,AMD");
   cfg_refresh   = prefs.getInt("refresh", 30);
   cfg_cycle_sec = prefs.getInt("cycle_sec", 15);
+  cfg_dim_sec   = prefs.getInt("dim_sec", 60);
+  cfg_off_sec   = prefs.getInt("off_sec", 300);
   prefs.end();
 
   idxQuotes[0].symbol = "^DJI";
@@ -949,15 +1077,18 @@ void setup() {
   server.begin();
 
   refreshAllQuotes();
-  lastPollMs  = millis();
-  lastCycleMs = millis();
-  firstPollDone = true;
+  lastPollMs         = millis();
+  lastCycleMs        = millis();
+  lastUserActivityMs = millis();
+  firstPollDone      = true;
 }
 
 void loop() {
   lv_tick_inc(5);
   lv_timer_handler();
   server.handleClient();
+
+  handle_screen_timeout();
 
   // On-screen SETUP button tapped
   if (setupModeRequested) {
@@ -976,9 +1107,10 @@ void loop() {
   }
 
   // Physical BOOT Button (GPIO 0):
-  // - Short press (< 3s) on release: Advance to next page
+  // - Short press (< 3s) on release: Wake screen / advance to next page
   // - Long hold (>= 3s): Enter Wi-Fi Setup Mode
   if (isConfigTriggerHeld()) {
+    wakeScreenIfNeeded(true);
     if (holdStartMs == 0) {
       holdStartMs = millis();
       configTriggeredThisPress = false;

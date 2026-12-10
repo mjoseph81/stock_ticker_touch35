@@ -1,37 +1,61 @@
-# ESP32 3.5" Touch IPS Live Stock Ticker
+# Touch 3.5 Stock Ticker (`stock_ticker_touch35`)
 
-A real-time, dark-themed stock market dashboard built for the **Waveshare ESP32-Touch-LCD-3.5-NE** development board (`480 × 320` landscape IPS display, `ST7796` SPI driver, `FT6336` capacitive touch, and `TCA9554` I/O expander).
-
-Pinned index cards for the **Dow Jones Industrial Average (`^DJI`)** and **NASDAQ Composite (`^IXIC`)** sit at the top with color-coded point/percentage deltas and 5-minute intraday sparklines, while up to **12 custom watchlist tickers** cycle below in pages of 4.
+A real-time stock market dashboard for the **Waveshare ESP32-Touch-LCD-3.5-NE** (`480 × 320` ST7796 capacitive touch display) powered by LVGL, `Arduino_GFX`, and Yahoo Finance intraday data.
 
 ## Features
-* **Pinned Market Indices:** Live values, point and percentage changes (color-coded emerald/rose), comma formatting, and 5-minute intraday trend sparklines for **DJI** and **NASDAQ**.
-* **Multi-Page Custom Watchlist:** Configure up to 12 stock symbols (4 displayed per page) with automatic page cycling (`Off`, `10s`, `15s`, `30s`, or `60s`) or manual stepping via the on-screen **`NEXT`** touch button or onboard **`BOOT`** button (`GPIO 0`).
-* **Live Market Status Header:** NTP-synced clock displaying real US equity session state (`OPEN`, `PRE-MKT`, `AFTER-HRS`, or `CLOSED`) alongside the last quote update time and current page/IP indicator.
-* **Touch & Captive Portal Setup UI:**
-  * Launches a SoftAP (`StockTicker-Setup` at `http://192.168.4.1`) on first boot, Wi-Fi connection failure, tapping **`SETUP`** on the screen, or holding **`BOOT`** (`GPIO 0`) for **3 seconds**.
-  * Scans nearby Wi-Fi networks with RSSI readouts, supports manual hidden SSID entry, includes a password visibility toggle, and remains accessible over LAN at `http://ticker.local` or `http://<board-ip>`.
-* **Persistent NVS Storage:** Saves Wi-Fi credentials, watchlist symbols, quote refresh interval (`5s`, `10s`, `30s`, `60s`), auto-cycle speed, and timezone in flash via `Preferences`.
+
+- **Pinned Market Indices:** Live price, dollar/percent change, and 5-minute intraday sparklines for **DJI** (`^DJI`) and **NASDAQ** (`^IXIC`).
+- **Configurable Watchlist (Up to 12 Symbols):** Displays 4 stocks per page with live price, dollar/percent change, and color-coded intraday sparklines (emerald green for gains, coral red for losses).
+- **Capacitive Touch & Physical Controls:**
+  - **On-Screen `NEXT` Button:** Advances immediately to the next watchlist page (`P1/2`, `P2/2`, etc.).
+  - **On-Screen `SETUP` Button:** Launches the Wi-Fi captive portal configuration mode.
+  - **Physical `BOOT` Button (`GPIO 0`):** Short press advances the watchlist page; holding for 3 seconds enters Setup Mode.
+- **Smart Backlight & Nighttime Power Saving:**
+  - **Inactivity Dimming:** Automatically dims the backlight after a configurable period of inactivity (`15s` to `5m`, or `Off`).
+  - **Daytime Readability (`7:00 AM – 5:00 PM`):** Dims after inactivity to save power while keeping quotes visible—never turns the display completely off during daytime hours.
+  - **Nighttime Screen Off (`Before 7:00 AM` & `After 5:00 PM`):** Turns the backlight completely off (`0%`) after the configured screen-off timeout, and automatically wakes back up at `7:00 AM`.
+  - **Touch-to-Wake:** Tapping anywhere on a dimmed or off screen immediately restores full brightness (`100%`) and consumes the wake tap so accidental button presses are prevented.
+- **Captive Portal & LAN Web Configuration:** Configure Wi-Fi credentials, watchlist tickers, auto-cycle interval, quote refresh rate, screen dim/off timers, and timezone from any browser (`http://ticker.local` or the device's IP address).
+
+---
 
 ## Hardware & Pinout
-* **Board:** Waveshare `ESP32-Touch-LCD-3.5-NE` (ESP32-WROOM / ESP32-D0WDR2-V3)
-* **Display:** 3.5" IPS Color LCD (`480 × 320` landscape, `ST7796` driver)
-* **Touch & Expander:** `FT6336` capacitive touch (`0x38`) and `TCA9554` I/O expander (`0x20`)
 
-| Function | ESP32 GPIO | Notes |
+- **Board:** Waveshare ESP32-Touch-LCD-3.5-NE (ESP32-WROOM, ST7796 `480 × 320` SPI LCD, FT6336U I2C Capacitive Touch, TCA9554 I2C I/O Expander)
+
+| Interface | Signal / Function | GPIO / Address |
 | :--- | :--- | :--- |
-| **LCD DC** | `GPIO 27` | SPI Data / Command |
-| **LCD CS** | `GPIO 5` | SPI Chip Select |
-| **LCD SCK** | `GPIO 18` | SPI Clock |
-| **LCD MOSI** | `GPIO 23` | SPI Data Out |
-| **LCD MISO** | `GPIO 19` | SPI Data In |
-| **LCD Backlight** | `GPIO 25` | PWM Backlight Control (`5 kHz`, 8-bit) |
-| **I2C SDA / SCL** | `GPIO 21` / `GPIO 22` | Shared by `FT6336` (`0x38`) and `TCA9554` (`0x20`) |
-| **BOOT Button** | `GPIO 0` | Active LOW — Short press: next page; Hold 3s: Setup Mode |
+| **SPI Display** | `DC` / `CS` / `SCK` / `MOSI` / `MISO` | `27` / `5` / `18` / `23` / `19` |
+| **Backlight PWM** | LED Backlight Control | `GPIO 25` (`5 kHz`, 8-bit) |
+| **I2C Bus** | `SDA` / `SCL` | `GPIO 21` / `GPIO 22` |
+| **I2C Devices** | TCA9554 Expander / FT6336U Touch | `0x20` / `0x38` |
+| **Button** | `BOOT` Button (Active LOW) | `GPIO 0` |
 
-## Project Structure
-```text
-stock_ticker_touch35/
-├── stock_ticker_touch35.ino
-├── README.md
-└── .gitignore
+---
+
+## Arduino IDE Settings
+
+- **Board:** `ESP32 Dev Module`
+- **Flash Size:** `4MB (32Mb)` (or matching module flash)
+- **Partition Scheme:** `Default 4MB with spiffs` (or `Minimal SPIFFS`)
+- **PSRAM:** `Disabled` (uses a memory-safe 4-line LVGL draw buffer in internal SRAM)
+- **Upload Speed:** `921600`
+
+### Required Libraries
+- `LVGL` (`v8.x` — configured with `Montserrat 12, 14, 16, 20, 28` fonts enabled in `lv_conf.h`)
+- `GFX Library for Arduino` (`Arduino_GFX_Library`)
+- `ArduinoJson` (`v7.x`)
+- `TCA9554`
+
+---
+
+## Setup & Usage
+
+1. **First Boot / Wi-Fi Setup:**
+   - On first boot (or when tapping **`SETUP`** / holding **`BOOT`** for 3 seconds), the ticker creates a Wi-Fi access point named **`StockTicker-Setup`**.
+   - Connect a phone or computer to `StockTicker-Setup` and open **`http://192.168.4.1`** in your browser.
+2. **Configure Preferences:**
+   - Select your Wi-Fi network (or click **Scan** / enter a hidden SSID), enter your password, and set your comma-separated watchlist symbols (up to 12).
+   - Adjust **Auto-Cycle Watchlist Pages**, **Quote Data Refresh Interval**, **Screen Dim After Inactivity**, **Screen Off After Inactivity (Before 7 AM & After 5 PM)**, and **Timezone**, then click **Save & Reboot**.
+3. **Updating Settings Later:**
+   - Tap **`SETUP`** in the top-right corner of the display, or navigate directly to **`http://ticker.local`** (or the IP shown in the top status bar) while on the same Wi-Fi network.
