@@ -1,0 +1,25 @@
+# Arduino IDE & Build Artifacts
+build/
+*.bin
+*.elf
+*.map
+*.hex
+*.uf2
+*.o
+*.d
+*.a
+
+# Secrets / Local Overrides (never commit real credentials)
+secrets.h
+config_local.h
+
+# Editor & IDE Folders
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS Generated Files
+.DS_Store
+Thumbs.db

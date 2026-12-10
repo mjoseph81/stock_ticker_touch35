@@ -1,0 +1,876 @@
+#include <WiFi.h>
+#include <WebServer.h>
+#include <DNSServer.h>
+#include <ESPmDNS.h>
+#include <HTTPClient.h>
+#include <WiFiClientSecure.h>
+#include <ArduinoJson.h>
+#include <Preferences.h>
+#include <time.h>
+#include <lvgl.h>
+#include "display_bsp.h"
+
+// ================= WAVESHARE ESP32-S3-RLCD-4.2 HARDWARE =================
+// DisplayPort(MOSI, SCLK, DC, CS, RST, WIDTH, HEIGHT)
+DisplayPort RlcdPort(12, 11, 5, 40, 41, 400, 300);
+
+#define CONFIG_BTN  18      // Onboard KEY button (active LOW; GPIO 0 is BOOT)
+
+// ================= CONFIG & NVS GLOBALS =================
+Preferences prefs;
+WebServer server(80);
+DNSServer dnsServer;
+
+const char* AP_SSID    = "StockTicker-Setup";
+const char* NTP_SERVER = "pool.ntp.org";
+const char* DEFAULT_TZ = "EST5EDT,M3.2.0,M11.1.0";
+
+String cfg_ssid      = "";
+String cfg_pass      = "";
+String cfg_tz        = DEFAULT_TZ;
+String cfg_symbols   = "AAPL,NVDA,MSFT,TSLA,AMZN,GOOGL,META,AMD";
+int    cfg_refresh   = 30; // Quote fetch interval in seconds (5, 10, 30, or 60)
+int    cfg_cycle_sec = 15; // Auto-cycle interval in seconds (0 = manual KEY button only)
+String scannedSsidOptions = "";
+
+// ================= LVGL & RLCD FRAMEBUFFER (400x300 LANDSCAPE) =================
+static const uint32_t SCREEN_W = 400;
+static const uint32_t SCREEN_H = 300;
+static lv_disp_draw_buf_t draw_buf;
+static lv_color_t buf1[SCREEN_W * 20];          // 16 KB LVGL stripe buffer
+
+// Dashboard LVGL Widgets
+lv_obj_t *lbl_header_status;
+lv_obj_t *lbl_header_ip;
+
+// Index Cards (0 = DJI, 1 = NASDAQ)
+lv_obj_t *lbl_idx_name[2];
+lv_obj_t *lbl_idx_price[2];
+lv_obj_t *lbl_idx_chg[2];
+lv_obj_t *chart_idx[2];
+lv_chart_series_t *ser_idx[2];
+
+// Watchlist Rows (4 visible rows per page, up to 12 configured symbols)
+static const int ROWS_PER_PAGE = 4;
+static const int MAX_WATCH     = 12;
+
+lv_obj_t *row_watch[ROWS_PER_PAGE];
+lv_obj_t *lbl_watch_sym[ROWS_PER_PAGE];
+lv_obj_t *lbl_watch_price[ROWS_PER_PAGE];
+lv_obj_t *lbl_watch_chg[ROWS_PER_PAGE];
+lv_obj_t *chart_watch[ROWS_PER_PAGE];
+lv_chart_series_t *ser_watch[ROWS_PER_PAGE];
+
+// Setup / Status Overlay Screen
+lv_obj_t *overlay_box;
+lv_obj_t *lbl_overlay_title;
+lv_obj_t *lbl_overlay_body;
+
+unsigned long holdStartMs             = 0;
+bool configTriggeredThisPress         = false;
+unsigned long lastPollMs              = 0;
+unsigned long lastCycleMs             = 0;
+bool firstPollDone                    = false;
+int currentPage                       = 0;
+
+struct QuoteData {
+  String symbol;
+  String label;
+  double price = 0.0;
+  double prevClose = 0.0;
+  double pctChange = 0.0;
+  bool valid = false;
+  static const int MAX_PTS = 85; // Covers full 6.5-hour session at 5m intervals + prevClose
+  lv_coord_t points[MAX_PTS];
+  int pointCount = 0;
+};
+
+QuoteData idxQuotes[2];
+QuoteData watchQuotes[MAX_WATCH];
+int watchCount = 0;
+
+// ================= NUMBER FORMATTING WITH COMMAS =================
+String formatWithCommas(double val, bool dollarPrefix) {
+  char raw[32];
+  snprintf(raw, sizeof(raw), "%.2f", fabs(val));
+  String s(raw);
+
+  int dotIdx = s.indexOf('.');
+  String intPart = (dotIdx >= 0) ? s.substring(0, dotIdx) : s;
+  String decPart = (dotIdx >= 0) ? s.substring(dotIdx) : "";
+
+  String formattedInt = "";
+  int count = 0;
+  for (int i = intPart.length() - 1; i >= 0; i--) {
+    formattedInt = intPart[i] + formattedInt;
+    count++;
+    if (count % 3 == 0 && i > 0) {
+      formattedInt = "," + formattedInt;
+    }
+  }
+
+  String prefix = (val < 0 ? "-" : "");
+  if (dollarPrefix) prefix += "$";
+  return prefix + formattedInt + decPart;
+}
+
+// ================= LVGL -> ST7305 RLCD FLUSH CALLBACK =================
+void my_disp_flush(lv_disp_drv_t *disp, const lv_area_t *area, lv_color_t *color_p) {
+  uint16_t *px = (uint16_t *)color_p;
+
+  for (int y = area->y1; y <= area->y2; y++) {
+    for (int x = area->x1; x <= area->x2; x++) {
+      uint8_t color = (*px < 0x7FFF) ? ColorBlack : ColorWhite;
+      RlcdPort.RLCD_SetPixel(x, y, color);
+      px++;
+    }
+  }
+
+  if (lv_disp_flush_is_last(disp)) {
+    RlcdPort.RLCD_Display();
+  }
+
+  lv_disp_flush_ready(disp);
+}
+
+void renderScreenNow() {
+  lv_obj_invalidate(lv_scr_act());
+  lv_tick_inc(50);
+  lv_timer_handler();
+}
+
+void showOverlay(const String& title, const String& body) {
+  lv_label_set_text(lbl_overlay_title, title.c_str());
+  lv_label_set_text(lbl_overlay_body, body.c_str());
+  lv_obj_clear_flag(overlay_box, LV_OBJ_FLAG_HIDDEN);
+  renderScreenNow();
+}
+
+void hideOverlay() {
+  lv_obj_add_flag(overlay_box, LV_OBJ_FLAG_HIDDEN);
+}
+
+// ================= BUTTON & PAGE HELPERS =================
+bool isConfigTriggerHeld() {
+  return (digitalRead(CONFIG_BTN) == LOW);
+}
+
+int getTotalPages() {
+  if (watchCount <= 0) return 1;
+  return (watchCount + ROWS_PER_PAGE - 1) / ROWS_PER_PAGE;
+}
+
+void advanceToNextPage() {
+  int total = getTotalPages();
+  if (total <= 1) {
+    currentPage = 0;
+    return;
+  }
+  currentPage++;
+  if (currentPage >= total || currentPage < 0) {
+    currentPage = 0;
+  }
+}
+
+// ================= WIFI SCAN & CAPTIVE PORTAL =================
+void scanAvailableNetworks() {
+  WiFi.disconnect(true);
+  delay(100);
+  WiFi.mode(WIFI_STA);
+  delay(100);
+
+  int n = WiFi.scanNetworks();
+  scannedSsidOptions = "";
+
+  String seen[32];
+  int seenCount = 0;
+
+  for (int i = 0; i < n && seenCount < 32; i++) {
+    String ssid = WiFi.SSID(i);
+    if (ssid.length() == 0) continue;
+
+    bool duplicate = false;
+    for (int j = 0; j < seenCount; j++) {
+      if (seen[j] == ssid) {
+        duplicate = true;
+        break;
+      }
+    }
+    if (duplicate) continue;
+    seen[seenCount++] = ssid;
+
+    String selected = (ssid == cfg_ssid) ? " selected" : "";
+    int rssi = WiFi.RSSI(i);
+    scannedSsidOptions += "<option value=\"" + ssid + "\"" + selected + ">" +
+                          ssid + " (" + String(rssi) + " dBm)</option>\n";
+  }
+
+  WiFi.scanDelete();
+}
+
+String buildConfigHtml(bool includeWifiScan) {
+  String html = "";
+  html += "<!DOCTYPE html><html><head>";
+  html += "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">";
+  html += "<title>RLCD Stock Ticker Setup</title>";
+  html += "<style>";
+  html += "body{font-family:-apple-system,sans-serif;background:#1e293b;color:#f8fafc;padding:20px;}";
+  html += ".card{max-width:420px;margin:0 auto;background:#0f172a;padding:24px;border-radius:10px;box-shadow:0 4px 12px rgba(0,0,0,0.4);}";
+  html += "h2{margin-top:0;text-align:center;}";
+  html += "label{display:block;margin-top:14px;font-size:14px;color:#94a3b8;}";
+  html += "input[type=\"text\"],input[type=\"password\"],select{width:100%;padding:10px;margin-top:6px;border-radius:6px;border:1px solid #334155;background:#1e293b;color:#fff;box-sizing:border-box;font-size:16px;}";
+  html += ".hint{font-size:12px;color:#64748b;margin-top:4px;}";
+  html += ".show-pass{display:flex;align-items:center;gap:8px;margin-top:8px;font-size:14px;color:#cbd5e1;cursor:pointer;}";
+  html += ".show-pass input{width:auto;margin:0;}";
+  html += ".row{display:flex;gap:8px;align-items:center;margin-top:6px;}";
+  html += ".row select{margin-top:0;flex:1;}";
+  html += ".rescan{width:auto;margin-top:0;padding:10px 14px;background:#334155;font-size:14px;}";
+  html += ".rescan:hover{background:#475569;}";
+  html += "button{width:100%;margin-top:22px;padding:12px;background:#2563eb;color:#fff;border:none;border-radius:6px;font-size:16px;font-weight:bold;cursor:pointer;}";
+  html += "button:hover{background:#1d4ed8;}";
+  html += "</style></head><body><div class=\"card\">";
+  html += "<h2>RLCD Stock Ticker Setup</h2>";
+  html += "<form action=\"/save\" method=\"POST\">";
+
+  html += "<label>Wi-Fi Network (SSID)</label><div class=\"row\">";
+  html += "<select id=\"ssid_select\" name=\"ssid_select\" onchange=\"toggleManualSsid()\">";
+
+  if (includeWifiScan && scannedSsidOptions.length() > 0) {
+    html += scannedSsidOptions;
+  } else if (cfg_ssid.length() > 0) {
+    html += "<option value=\"" + cfg_ssid + "\" selected>" + cfg_ssid + " (Current)</option>";
+  }
+
+  html += "<option value=\"__manual__\">Other (Enter manually)...</option>";
+  html += "</select>";
+  html += "<button type=\"button\" class=\"rescan\" onclick=\"location.href='/rescan'\">Scan</button>";
+  html += "</div>";
+
+  html += "<input type=\"text\" id=\"ssid_manual\" name=\"ssid_manual\" value=\"" + cfg_ssid + "\" placeholder=\"Enter hidden SSID\" style=\"display:none;margin-top:8px;\">";
+
+  html += "<label>Wi-Fi Password</label>";
+  html += "<input type=\"password\" id=\"pass\" name=\"pass\" value=\"" + cfg_pass + "\" placeholder=\"Enter Wi-Fi Password\">";
+  html += "<label class=\"show-pass\"><input type=\"checkbox\" onclick=\"var p=document.getElementById('pass');p.type=this.checked?'text':'password';\"> Show password</label>";
+
+  html += "<label>Watchlist Stock Symbols (Up to 12)</label>";
+  html += "<input type=\"text\" name=\"symbols\" value=\"" + cfg_symbols + "\" placeholder=\"AAPL, NVDA, MSFT, TSLA, AMZN, GOOGL\">";
+  html += "<div class=\"hint\">DJI and NASDAQ stay pinned at the top. Press KEY button anytime to advance pages.</div>";
+
+  html += "<label>Auto-Cycle Watchlist Pages</label><select name=\"cycle_sec\">";
+  html += "<option value=\"0\""  + String(cfg_cycle_sec == 0  ? " selected" : "") + ">Off (Manual KEY button only)</option>";
+  html += "<option value=\"10\"" + String(cfg_cycle_sec == 10 ? " selected" : "") + ">Every 10 seconds</option>";
+  html += "<option value=\"15\"" + String(cfg_cycle_sec == 15 ? " selected" : "") + ">Every 15 seconds</option>";
+  html += "<option value=\"30\"" + String(cfg_cycle_sec == 30 ? " selected" : "") + ">Every 30 seconds</option>";
+  html += "<option value=\"60\"" + String(cfg_cycle_sec == 60 ? " selected" : "") + ">Every 60 seconds</option>";
+  html += "</select>";
+
+  html += "<label>Quote Data Refresh Interval</label><select name=\"refresh\">";
+  html += "<option value=\"5\""  + String(cfg_refresh == 5  ? " selected" : "") + ">Every 5 seconds</option>";
+  html += "<option value=\"10\"" + String(cfg_refresh == 10 ? " selected" : "") + ">Every 10 seconds</option>";
+  html += "<option value=\"30\"" + String(cfg_refresh == 30 ? " selected" : "") + ">Every 30 seconds</option>";
+  html += "<option value=\"60\"" + String(cfg_refresh == 60 ? " selected" : "") + ">Every 60 seconds</option>";
+  html += "</select>";
+
+  html += "<label>Timezone</label><select name=\"tz\">";
+  html += "<option value=\"EST5EDT,M3.2.0,M11.1.0\"" + String(cfg_tz == "EST5EDT,M3.2.0,M11.1.0" ? " selected" : "") + ">US Eastern (EST/EDT)</option>";
+  html += "<option value=\"CST6CDT,M3.2.0,M11.1.0\"" + String(cfg_tz == "CST6CDT,M3.2.0,M11.1.0" ? " selected" : "") + ">US Central (CST/CDT)</option>";
+  html += "<option value=\"MST7MDT,M3.2.0,M11.1.0\"" + String(cfg_tz == "MST7MDT,M3.2.0,M11.1.0" ? " selected" : "") + ">US Mountain (MST/MDT)</option>";
+  html += "<option value=\"PST8PDT,M3.2.0,M11.1.0\"" + String(cfg_tz == "PST8PDT,M3.2.0,M11.1.0" ? " selected" : "") + ">US Pacific (PST/PDT)</option>";
+  html += "<option value=\"UTC0\""                   + String(cfg_tz == "UTC0"                   ? " selected" : "") + ">UTC</option>";
+  html += "</select>";
+
+  html += "<button type=\"submit\">Save &amp; Reboot</button>";
+  html += "</form></div>";
+  html += "<script>";
+  html += "function toggleManualSsid(){var s=document.getElementById('ssid_select'),m=document.getElementById('ssid_manual');m.style.display=(s.value==='__manual__')?'block':'none';m.required=(s.value==='__manual__');}";
+  html += "toggleManualSsid();";
+  html += "</script></body></html>";
+
+  return html;
+}
+
+void handleRoot() {
+  server.send(200, "text/html", buildConfigHtml(true));
+}
+
+void handleSave() {
+  String newSsid = server.arg("ssid_select");
+  if (newSsid == "__manual__") {
+    newSsid = server.arg("ssid_manual");
+  }
+  newSsid.trim();
+
+  if (newSsid.length() > 0) {
+    String newPass  = server.arg("pass");
+    String newTz    = server.arg("tz");
+    String newSyms  = server.arg("symbols");
+    int newRefresh  = server.arg("refresh").toInt();
+    int newCycleSec = server.arg("cycle_sec").toInt();
+
+    if (newRefresh < 5) newRefresh = 30;
+    if (newCycleSec < 0) newCycleSec = 0;
+
+    newSyms.toUpperCase();
+    newSyms.replace(" ", "");
+    while (newSyms.startsWith(",")) newSyms.remove(0, 1);
+    while (newSyms.endsWith(","))   newSyms.remove(newSyms.length() - 1);
+
+    prefs.begin("stock_ticker", false);
+    prefs.putString("ssid", newSsid);
+    prefs.putString("pass", newPass);
+    prefs.putString("symbols", newSyms);
+    prefs.putInt("refresh", newRefresh);
+    prefs.putInt("cycle_sec", newCycleSec);
+    if (newTz.length() > 0) {
+      prefs.putString("tz", newTz);
+    }
+    prefs.end();
+
+    server.send(200, "text/html",
+      "<html><body style='font-family:-apple-system,sans-serif;background:#0f172a;color:#f8fafc;text-align:center;padding:40px;'>"
+      "<h2>Settings Saved!</h2><p>Rebooting Stock Ticker...</p></body></html>");
+
+    showOverlay("SAVED", "Settings saved!\nRebooting Stock Ticker...");
+    delay(1500);
+    ESP.restart();
+  } else {
+    server.send(400, "text/plain", "Missing SSID");
+  }
+}
+
+void enterConfigMode() {
+  Serial.println("[CFG] Scanning Wi-Fi networks...");
+  showOverlay("SETUP MODE", "Scanning nearby Wi-Fi networks...\nPlease wait...");
+
+  scanAvailableNetworks();
+
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP(AP_SSID);
+
+  IPAddress apIP = WiFi.softAPIP();
+  Serial.print("[CFG] AP IP: ");
+  Serial.println(apIP);
+
+  String msg = "1. Connect phone/PC to Wi-Fi:\n" + String(AP_SSID) +
+               "\n\n2. Open browser to:\nhttp://" + apIP.toString() +
+               "\n\nWaiting for configuration...";
+  showOverlay("SETUP MODE", msg);
+
+  dnsServer.start(53, "*", apIP);
+
+  server.on("/", HTTP_GET, handleRoot);
+  server.on("/rescan", HTTP_GET, []() {
+    WiFi.softAPdisconnect(true);
+    scanAvailableNetworks();
+    WiFi.mode(WIFI_AP);
+    WiFi.softAP(AP_SSID);
+    server.sendHeader("Location", "/");
+    server.send(302, "text/plain", "");
+  });
+  server.on("/save", HTTP_POST, handleSave);
+  server.onNotFound(handleRoot);
+  server.begin();
+
+  while (true) {
+    dnsServer.processNextRequest();
+    server.handleClient();
+    delay(5);
+  }
+}
+
+// ================= YAHOO FINANCE DATA FETCHER =================
+void parseWatchSymbols() {
+  watchCount = 0;
+  int start = 0;
+  while (start < (int)cfg_symbols.length() && watchCount < MAX_WATCH) {
+    int comma = cfg_symbols.indexOf(',', start);
+    String token = (comma == -1) ? cfg_symbols.substring(start) : cfg_symbols.substring(start, comma);
+    token.trim();
+    if (token.length() > 0) {
+      watchQuotes[watchCount].symbol = token;
+      watchQuotes[watchCount].label  = token;
+      watchCount++;
+    }
+    if (comma == -1) break;
+    start = comma + 1;
+  }
+}
+
+bool fetchYahooQuote(QuoteData &q) {
+  WiFiClientSecure client;
+  client.setInsecure();
+
+  HTTPClient http;
+  String encodedSym = q.symbol;
+  encodedSym.replace("^", "%5E");
+
+  // 5-minute interval gives high intraday granularity right from 9:30 AM open
+  String url = "https://query1.finance.yahoo.com/v8/finance/chart/" + encodedSym + "?interval=5m&range=1d";
+  http.setUserAgent("Mozilla/5.0");
+  http.setTimeout(8000);
+
+  if (!http.begin(client, url)) {
+    return false;
+  }
+
+  int code = http.GET();
+  if (code != 200) {
+    Serial.printf("[HTTP] %s failed: %d\n", q.symbol.c_str(), code);
+    http.end();
+    return false;
+  }
+
+  String payload = http.getString();
+  http.end();
+
+  JsonDocument filter;
+  filter["chart"]["result"][0]["meta"]["regularMarketPrice"] = true;
+  filter["chart"]["result"][0]["meta"]["chartPreviousClose"] = true;
+  filter["chart"]["result"][0]["indicators"]["quote"][0]["close"] = true;
+
+  JsonDocument doc;
+  DeserializationError err = deserializeJson(doc, payload, DeserializationOption::Filter(filter));
+  if (err) {
+    Serial.printf("[JSON] %s error: %s\n", q.symbol.c_str(), err.c_str());
+    return false;
+  }
+
+  JsonObject result = doc["chart"]["result"][0];
+  if (result.isNull()) return false;
+
+  q.price     = result["meta"]["regularMarketPrice"] | 0.0;
+  q.prevClose = result["meta"]["chartPreviousClose"] | q.price;
+  if (q.prevClose > 0.0) {
+    q.pctChange = ((q.price - q.prevClose) / q.prevClose) * 100.0;
+  } else {
+    q.pctChange = 0.0;
+  }
+
+  JsonArray closes = result["indicators"]["quote"][0]["close"];
+  double rawVals[100];
+  int rawCount = 0;
+  double minVal = 1e12, maxVal = -1e12;
+
+  // Anchor sparkline to previous close so a trend line draws immediately at 9:30 AM open
+  if (q.prevClose > 0.0) {
+    rawVals[rawCount++] = q.prevClose;
+    minVal = q.prevClose;
+    maxVal = q.prevClose;
+  }
+
+  for (JsonVariant v : closes) {
+    if (!v.isNull() && rawCount < 100) {
+      double val = v.as<double>();
+      rawVals[rawCount++] = val;
+      if (val < minVal) minVal = val;
+      if (val > maxVal) maxVal = val;
+    }
+  }
+
+  // Ensure live price is always reflected as the final point on the trend line
+  if (q.price > 0.0 && rawCount > 0 && rawCount < 100) {
+    if (fabs(rawVals[rawCount - 1] - q.price) > 0.0001) {
+      rawVals[rawCount++] = q.price;
+      if (q.price < minVal) minVal = q.price;
+      if (q.price > maxVal) maxVal = q.price;
+    }
+  }
+
+  q.pointCount = 0;
+  if (rawCount >= 2) {
+    double span = maxVal - minVal;
+    if (span < 0.0001) span = 1.0;
+    int step = (rawCount > QuoteData::MAX_PTS) ? ((rawCount + QuoteData::MAX_PTS - 1) / QuoteData::MAX_PTS) : 1;
+    for (int i = 0; i < rawCount && q.pointCount < QuoteData::MAX_PTS; i += step) {
+      int scaled = (int)(((rawVals[i] - minVal) / span) * 80.0) + 10;
+      q.points[q.pointCount++] = constrain(scaled, 8, 92);
+    }
+  }
+
+  q.valid = (q.price > 0.0);
+  return q.valid;
+}
+
+// ================= MARKET STATUS HELPER =================
+String getMarketStatusLabel(const struct tm &t) {
+  // tm_wday: 0 = Sunday, 6 = Saturday
+  if (t.tm_wday == 0 || t.tm_wday == 6) {
+    return "CLOSED";
+  }
+
+  int minsSinceMidnight = (t.tm_hour * 60) + t.tm_min;
+  int preMarketOpen  = 4 * 60;          // 4:00 AM
+  int regularOpen    = (9 * 60) + 30;   // 9:30 AM
+  int regularClose   = 16 * 60;         // 4:00 PM
+  int afterHrsClose  = 20 * 60;         // 8:00 PM
+
+  if (minsSinceMidnight >= regularOpen && minsSinceMidnight < regularClose) {
+    return "OPEN";
+  } else if (minsSinceMidnight >= preMarketOpen && minsSinceMidnight < regularOpen) {
+    return "PRE-MKT";
+  } else if (minsSinceMidnight >= regularClose && minsSinceMidnight < afterHrsClose) {
+    return "AFTER-HRS";
+  }
+  return "CLOSED";
+}
+
+// ================= BUILD UI (FULL 400x300 RLCD DASHBOARD) =================
+lv_obj_t* createSparkline(lv_obj_t *parent, int w, int h, lv_chart_series_t **outSeries) {
+  lv_obj_t *chart = lv_chart_create(parent);
+  lv_obj_set_size(chart, w, h);
+  lv_chart_set_type(chart, LV_CHART_TYPE_LINE);
+  lv_chart_set_point_count(chart, 24);
+  lv_chart_set_range(chart, LV_CHART_AXIS_PRIMARY_Y, 0, 100);
+  lv_chart_set_div_line_count(chart, 0, 0);
+  lv_obj_set_style_bg_color(chart, lv_color_white(), 0);
+  lv_obj_set_style_border_color(chart, lv_color_black(), 0);
+  lv_obj_set_style_border_width(chart, 1, 0);
+  lv_obj_set_style_pad_all(chart, 2, 0);
+  lv_obj_set_style_size(chart, 0, LV_PART_INDICATOR);
+  lv_obj_set_style_line_width(chart, 2, LV_PART_ITEMS);
+
+  *outSeries = lv_chart_add_series(chart, lv_color_black(), LV_CHART_AXIS_PRIMARY_Y);
+  return chart;
+}
+
+void buildUI() {
+  lv_obj_t *paper = lv_scr_act();
+  lv_obj_set_style_bg_color(paper, lv_color_white(), 0);
+  lv_obj_set_style_border_color(paper, lv_color_black(), 0);
+  lv_obj_set_style_border_width(paper, 2, 0);
+  lv_obj_set_style_pad_all(paper, 6, 0);
+  lv_obj_clear_flag(paper, LV_OBJ_FLAG_SCROLLABLE);
+
+  // --- Top Header Bar (y: 0..22) ---
+  lbl_header_status = lv_label_create(paper);
+  lv_label_set_text(lbl_header_status, "STARTING...");
+  lv_obj_set_style_text_color(lbl_header_status, lv_color_black(), 0);
+  lv_obj_set_style_text_font(lbl_header_status, &lv_font_montserrat_14, 0);
+  lv_obj_align(lbl_header_status, LV_ALIGN_TOP_LEFT, 2, 0);
+
+  lbl_header_ip = lv_label_create(paper);
+  lv_label_set_text(lbl_header_ip, "P1/1");
+  lv_obj_set_style_text_color(lbl_header_ip, lv_color_black(), 0);
+  lv_obj_set_style_text_font(lbl_header_ip, &lv_font_montserrat_14, 0);
+  lv_obj_align(lbl_header_ip, LV_ALIGN_TOP_RIGHT, -2, 0);
+
+  // --- Two Pinned Index Cards: DJI & NASDAQ (y: 22..120) ---
+  for (int i = 0; i < 2; i++) {
+    lv_obj_t *card = lv_obj_create(paper);
+    lv_obj_set_size(card, 188, 96);
+    lv_obj_set_pos(card, (i == 0) ? 2 : 194, 22);
+    lv_obj_set_style_bg_color(card, lv_color_white(), 0);
+    lv_obj_set_style_border_color(card, lv_color_black(), 0);
+    lv_obj_set_style_border_width(card, 2, 0);
+    lv_obj_set_style_radius(card, 4, 0);
+    lv_obj_set_style_pad_all(card, 6, 0);
+    lv_obj_clear_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+
+    lbl_idx_name[i] = lv_label_create(card);
+    lv_label_set_text(lbl_idx_name[i], (i == 0) ? "DJI" : "NASDAQ");
+    lv_obj_set_style_text_color(lbl_idx_name[i], lv_color_black(), 0);
+    lv_obj_set_style_text_font(lbl_idx_name[i], &lv_font_montserrat_16, 0);
+    lv_obj_align(lbl_idx_name[i], LV_ALIGN_TOP_LEFT, 0, 0);
+
+    lbl_idx_chg[i] = lv_label_create(card);
+    lv_label_set_text(lbl_idx_chg[i], "--%");
+    lv_obj_set_style_text_color(lbl_idx_chg[i], lv_color_black(), 0);
+    lv_obj_set_style_text_font(lbl_idx_chg[i], &lv_font_montserrat_14, 0);
+    lv_obj_align(lbl_idx_chg[i], LV_ALIGN_TOP_RIGHT, 0, 1);
+
+    lbl_idx_price[i] = lv_label_create(card);
+    lv_label_set_text(lbl_idx_price[i], "Loading...");
+    lv_obj_set_style_text_color(lbl_idx_price[i], lv_color_black(), 0);
+    lv_obj_set_style_text_font(lbl_idx_price[i], &lv_font_montserrat_20, 0);
+    lv_obj_align(lbl_idx_price[i], LV_ALIGN_TOP_LEFT, 0, 22);
+
+    chart_idx[i] = createSparkline(card, 172, 34, &ser_idx[i]);
+    lv_obj_align(chart_idx[i], LV_ALIGN_BOTTOM_MID, 0, 0);
+  }
+
+  // --- Watchlist Divider (y: 123) ---
+  lv_obj_t *divLine = lv_obj_create(paper);
+  lv_obj_set_size(divLine, 380, 2);
+  lv_obj_set_style_bg_color(divLine, lv_color_black(), 0);
+  lv_obj_set_style_border_width(divLine, 0, 0);
+  lv_obj_set_pos(divLine, 2, 123);
+
+  // --- 4 Visible Watchlist Rows (y: 129..284) ---
+  for (int i = 0; i < ROWS_PER_PAGE; i++) {
+    int yPos = 129 + (i * 39);
+    row_watch[i] = lv_obj_create(paper);
+    lv_obj_set_size(row_watch[i], 380, 36);
+    lv_obj_set_pos(row_watch[i], 2, yPos);
+    lv_obj_set_style_bg_color(row_watch[i], lv_color_white(), 0);
+    lv_obj_set_style_border_color(row_watch[i], lv_color_black(), 0);
+    lv_obj_set_style_border_width(row_watch[i], 1, 0);
+    lv_obj_set_style_radius(row_watch[i], 3, 0);
+    lv_obj_set_style_pad_hor(row_watch[i], 6, 0);
+    lv_obj_set_style_pad_ver(row_watch[i], 2, 0);
+    lv_obj_clear_flag(row_watch[i], LV_OBJ_FLAG_SCROLLABLE);
+
+    lbl_watch_sym[i] = lv_label_create(row_watch[i]);
+    lv_label_set_text(lbl_watch_sym[i], "---");
+    lv_obj_set_style_text_color(lbl_watch_sym[i], lv_color_black(), 0);
+    lv_obj_set_style_text_font(lbl_watch_sym[i], &lv_font_montserrat_16, 0);
+    lv_obj_align(lbl_watch_sym[i], LV_ALIGN_LEFT_MID, 0, 0);
+
+    lbl_watch_price[i] = lv_label_create(row_watch[i]);
+    lv_label_set_text(lbl_watch_price[i], "$--.--");
+    lv_obj_set_style_text_color(lbl_watch_price[i], lv_color_black(), 0);
+    lv_obj_set_style_text_font(lbl_watch_price[i], &lv_font_montserrat_16, 0);
+    lv_obj_align(lbl_watch_price[i], LV_ALIGN_LEFT_MID, 76, 0);
+
+    lbl_watch_chg[i] = lv_label_create(row_watch[i]);
+    lv_label_set_text(lbl_watch_chg[i], "--%");
+    lv_obj_set_style_text_color(lbl_watch_chg[i], lv_color_black(), 0);
+    lv_obj_set_style_text_font(lbl_watch_chg[i], &lv_font_montserrat_14, 0);
+    lv_obj_align(lbl_watch_chg[i], LV_ALIGN_LEFT_MID, 178, 0);
+
+    chart_watch[i] = createSparkline(row_watch[i], 105, 28, &ser_watch[i]);
+    lv_obj_align(chart_watch[i], LV_ALIGN_RIGHT_MID, 0, 0);
+  }
+
+  // --- Full-Screen Overlay for Boot / Setup Mode ---
+  overlay_box = lv_obj_create(paper);
+  lv_obj_set_size(overlay_box, 384, 284);
+  lv_obj_align(overlay_box, LV_ALIGN_CENTER, 0, 0);
+  lv_obj_set_style_bg_color(overlay_box, lv_color_white(), 0);
+  lv_obj_set_style_border_color(overlay_box, lv_color_black(), 0);
+  lv_obj_set_style_border_width(overlay_box, 2, 0);
+  lv_obj_set_style_pad_all(overlay_box, 14, 0);
+  lv_obj_clear_flag(overlay_box, LV_OBJ_FLAG_SCROLLABLE);
+
+  lbl_overlay_title = lv_label_create(overlay_box);
+  lv_label_set_text(lbl_overlay_title, "STOCK TICKER");
+  lv_obj_set_style_text_color(lbl_overlay_title, lv_color_black(), 0);
+  lv_obj_set_style_text_font(lbl_overlay_title, &lv_font_montserrat_28, 0);
+  lv_obj_align(lbl_overlay_title, LV_ALIGN_TOP_MID, 0, 0);
+
+  lbl_overlay_body = lv_label_create(overlay_box);
+  lv_label_set_long_mode(lbl_overlay_body, LV_LABEL_LONG_WRAP);
+  lv_obj_set_width(lbl_overlay_body, 350);
+  lv_obj_set_style_text_align(lbl_overlay_body, LV_TEXT_ALIGN_CENTER, 0);
+  lv_obj_set_style_text_color(lbl_overlay_body, lv_color_black(), 0);
+  lv_obj_set_style_text_font(lbl_overlay_body, &lv_font_montserrat_20, 0);
+  lv_label_set_text(lbl_overlay_body, "Starting...");
+  lv_obj_align(lbl_overlay_body, LV_ALIGN_CENTER, 0, 12);
+}
+
+void applySeriesPoints(lv_obj_t *chart, lv_chart_series_t *ser, QuoteData &q) {
+  if (q.pointCount < 2) return;
+  lv_chart_set_point_count(chart, q.pointCount);
+  lv_chart_set_ext_y_array(chart, ser, q.points);
+  lv_chart_refresh(chart);
+  lv_obj_invalidate(chart);
+}
+
+// Render the current page of 4 stocks without re-fetching network data
+void renderCurrentDashboardPage() {
+  int totalPages = getTotalPages();
+  if (currentPage >= totalPages || currentPage < 0) {
+    currentPage = 0;
+  }
+
+  // Update header right side with page indicator (plus auto-cycle tag) + IP
+  char rightHeader[48];
+  const char* modeTag = (cfg_cycle_sec > 0 && totalPages > 1) ? "A " : "";
+  snprintf(rightHeader, sizeof(rightHeader), "%sP%d/%d | %s",
+           modeTag, currentPage + 1, totalPages, WiFi.localIP().toString().c_str());
+  lv_label_set_text(lbl_header_ip, rightHeader);
+
+  // Update DJI & NASDAQ cards with comma formatting
+  for (int i = 0; i < 2; i++) {
+    if (idxQuotes[i].valid) {
+      String priceStr = formatWithCommas(idxQuotes[i].price, false);
+      char chgBuf[24];
+      const char* arrow = (idxQuotes[i].pctChange >= 0) ? "+" : "";
+      snprintf(chgBuf, sizeof(chgBuf), "%s%.2f%%", arrow, idxQuotes[i].pctChange);
+
+      lv_label_set_text(lbl_idx_price[i], priceStr.c_str());
+      lv_label_set_text(lbl_idx_chg[i], chgBuf);
+      applySeriesPoints(chart_idx[i], ser_idx[i], idxQuotes[i]);
+    }
+  }
+
+  // Update the 4 visible rows for the active page
+  int startIdx = currentPage * ROWS_PER_PAGE;
+  for (int row = 0; row < ROWS_PER_PAGE; row++) {
+    int stockIdx = startIdx + row;
+    if (stockIdx < watchCount) {
+      lv_obj_clear_flag(row_watch[row], LV_OBJ_FLAG_HIDDEN);
+      lv_label_set_text(lbl_watch_sym[row], watchQuotes[stockIdx].label.c_str());
+
+      if (watchQuotes[stockIdx].valid) {
+        String priceStr = formatWithCommas(watchQuotes[stockIdx].price, true);
+        char chgBuf[24];
+        const char* arrow = (watchQuotes[stockIdx].pctChange >= 0) ? "+" : "";
+        snprintf(chgBuf, sizeof(chgBuf), "%s%.2f%%", arrow, watchQuotes[stockIdx].pctChange);
+
+        lv_label_set_text(lbl_watch_price[row], priceStr.c_str());
+        lv_label_set_text(lbl_watch_chg[row], chgBuf);
+        applySeriesPoints(chart_watch[row], ser_watch[row], watchQuotes[stockIdx]);
+      } else {
+        lv_label_set_text(lbl_watch_price[row], "ERR");
+        lv_label_set_text(lbl_watch_chg[row], "--");
+      }
+    } else {
+      lv_obj_add_flag(row_watch[row], LV_OBJ_FLAG_HIDDEN);
+    }
+  }
+
+  hideOverlay();
+  renderScreenNow();
+}
+
+void refreshAllQuotes() {
+  struct tm timeinfo;
+  if (getLocalTime(&timeinfo, 100)) {
+    char headerBuf[40];
+    int h12 = timeinfo.tm_hour % 12;
+    if (h12 == 0) h12 = 12;
+    String status = getMarketStatusLabel(timeinfo);
+    snprintf(headerBuf, sizeof(headerBuf), "%s %d:%02d %s",
+             status.c_str(), h12, timeinfo.tm_min, (timeinfo.tm_hour >= 12) ? "PM" : "AM");
+    lv_label_set_text(lbl_header_status, headerBuf);
+  }
+
+  // 1. Fetch Pinned Indices (DJI & NASDAQ)
+  for (int i = 0; i < 2; i++) {
+    fetchYahooQuote(idxQuotes[i]);
+    server.handleClient();
+  }
+
+  // 2. Fetch All Configured Watchlist Stocks
+  for (int i = 0; i < watchCount; i++) {
+    fetchYahooQuote(watchQuotes[i]);
+    server.handleClient();
+  }
+
+  renderCurrentDashboardPage();
+}
+
+// ================= SETUP & LOOP =================
+void setup() {
+  Serial.begin(115200);
+  delay(500);
+  pinMode(CONFIG_BTN, INPUT_PULLUP);
+
+  // 1. Load saved settings from NVS (Preferences)
+  prefs.begin("stock_ticker", true);
+  cfg_ssid      = prefs.getString("ssid", "");
+  cfg_pass      = prefs.getString("pass", "");
+  cfg_tz        = prefs.getString("tz", DEFAULT_TZ);
+  cfg_symbols   = prefs.getString("symbols", "AAPL,NVDA,MSFT,TSLA,AMZN,GOOGL,META,AMD");
+  cfg_refresh   = prefs.getInt("refresh", 30);
+  cfg_cycle_sec = prefs.getInt("cycle_sec", 15);
+  prefs.end();
+
+  idxQuotes[0].symbol = "^DJI";
+  idxQuotes[0].label  = "DJI";
+  idxQuotes[1].symbol = "^IXIC";
+  idxQuotes[1].label  = "NASDAQ";
+  parseWatchSymbols();
+
+  // 2. Initialize Waveshare ST7305 RLCD display (400x300 landscape)
+  RlcdPort.RLCD_Init();
+
+  // 3. Initialize LVGL with 16 KB stripe buffer
+  lv_init();
+  lv_disp_draw_buf_init(&draw_buf, buf1, NULL, SCREEN_W * 20);
+
+  static lv_disp_drv_t disp_drv;
+  lv_disp_drv_init(&disp_drv);
+  disp_drv.hor_res  = SCREEN_W;
+  disp_drv.ver_res  = SCREEN_H;
+  disp_drv.flush_cb = my_disp_flush;
+  disp_drv.draw_buf = &draw_buf;
+  lv_disp_drv_register(&disp_drv);
+
+  buildUI();
+
+  // 4. If no Wi-Fi credentials saved yet, launch AP Config Mode immediately
+  if (cfg_ssid.length() == 0) {
+    enterConfigMode();
+  }
+
+  // 5. Connect to saved Wi-Fi
+  showOverlay("CONNECTING", "Connecting to:\n" + cfg_ssid);
+
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(cfg_ssid.c_str(), cfg_pass.c_str());
+
+  unsigned long wifiStart = millis();
+  while (WiFi.status() != WL_CONNECTED) {
+    if (isConfigTriggerHeld() || (millis() - wifiStart > 15000)) {
+      enterConfigMode();
+    }
+    delay(50);
+  }
+
+  configTzTime(cfg_tz.c_str(), NTP_SERVER);
+  MDNS.begin("ticker");
+
+  String ipStr = WiFi.localIP().toString();
+  showOverlay("ONLINE", "Connected!\nFetching market quotes...\n\nConfig: http://" + ipStr);
+
+  // 6. Start LAN Web Config Server
+  server.on("/", HTTP_GET, []() {
+    server.send(200, "text/html", buildConfigHtml(false));
+  });
+  server.on("/rescan", HTTP_GET, []() {
+    enterConfigMode();
+  });
+  server.on("/save", HTTP_POST, handleSave);
+  server.begin();
+
+  refreshAllQuotes();
+  lastPollMs  = millis();
+  lastCycleMs = millis();
+  firstPollDone = true;
+}
+
+void loop() {
+  server.handleClient();
+
+  // KEY Button (IO18):
+  // - Short press (< 3s) on release: Advance to next page (wraps to P1 after last page)
+  // - Long hold (>= 3s): Enter Wi-Fi Setup Mode
+  if (isConfigTriggerHeld()) {
+    if (holdStartMs == 0) {
+      holdStartMs = millis();
+      configTriggeredThisPress = false;
+    } else if (!configTriggeredThisPress && (millis() - holdStartMs >= 3000)) {
+      configTriggeredThisPress = true;
+      enterConfigMode();
+    }
+  } else {
+    if (holdStartMs > 0 && !configTriggeredThisPress) {
+      unsigned long pressDuration = millis() - holdStartMs;
+      if (pressDuration >= 50 && firstPollDone && getTotalPages() > 1) {
+        advanceToNextPage();
+        lastCycleMs = millis();
+        renderCurrentDashboardPage();
+      }
+    }
+    holdStartMs = 0;
+    configTriggeredThisPress = false;
+  }
+
+  // Auto-cycle pages when enabled and > 1 page exists
+  if (firstPollDone && cfg_cycle_sec > 0 && getTotalPages() > 1) {
+    if (millis() - lastCycleMs >= (unsigned long)cfg_cycle_sec * 1000UL) {
+      lastCycleMs = millis();
+      advanceToNextPage();
+      renderCurrentDashboardPage();
+    }
+  }
+
+  // Refresh quotes on configured interval
+  if (firstPollDone && (millis() - lastPollMs >= (unsigned long)cfg_refresh * 1000UL)) {
+    lastPollMs = millis();
+    refreshAllQuotes();
+  }
+
+  delay(30);
+}
