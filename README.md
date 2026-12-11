@@ -1,6 +1,6 @@
 # Touch 3.5 Stock Ticker (`stock_ticker_touch35`)
 
-A real-time stock market dashboard for the **Waveshare ESP32-Touch-LCD-3.5-NE** (`480 × 320` ST7796 capacitive touch display) powered by LVGL, `Arduino_GFX`, and Yahoo Finance intraday data.
+A real-time stock market dashboard for the **Waveshare ESP32-Touch-LCD-3.5-EN** (`480 × 320` ST7796 capacitive touch display) powered by LVGL, `Arduino_GFX`, and Yahoo Finance intraday data.
 
 ## Features
 
