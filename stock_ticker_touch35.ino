@@ -125,17 +125,13 @@ void set_brightness(uint8_t b) {
   ledcWrite(PWM_PIN, b);
 }
 
-void wakeScreenIfNeeded(bool forceRedraw = false) {
+void wakeScreenIfNeeded() {
   lastUserActivityMs = millis();
-  lv_disp_trig_activity(NULL);
 
   if (is_off || is_dimmed) {
     set_brightness(BRIGHTNESS_FULL);
     is_off    = false;
     is_dimmed = false;
-    if (forceRedraw) {
-      lv_obj_invalidate(lv_scr_act());
-    }
   }
 }
 
@@ -188,7 +184,6 @@ void handle_screen_timeout() {
       set_brightness(BRIGHTNESS_FULL);
       is_dimmed = false;
     }
-    lv_obj_invalidate(lv_scr_act());
     return;
   }
 
@@ -206,7 +201,6 @@ void handle_screen_timeout() {
     set_brightness(BRIGHTNESS_FULL);
     is_dimmed = false;
     is_off    = false;
-    lv_obj_invalidate(lv_scr_act());
   }
 }
 
@@ -254,10 +248,10 @@ void my_disp_flush(lv_disp_drv_t *d, const lv_area_t *a, lv_color_t *c) {
 }
 
 void my_touchpad_read(lv_indev_drv_t *indev_driver, lv_indev_data_t *data) {
-  static bool wasPressed     = false;
+  static bool wasPressed      = false;
   static bool wokeOnThisTouch = false;
-  static int16_t lastX       = 0;
-  static int16_t lastY       = 0;
+  static int16_t lastX        = 0;
+  static int16_t lastY        = 0;
 
   data->state = LV_INDEV_STATE_REL;
 
@@ -270,6 +264,14 @@ void my_touchpad_read(lv_indev_drv_t *indev_driver, lv_indev_data_t *data) {
     uint8_t touch_count = Wire.read();
 
     if (touch_count > 0 && touch_count <= 2) {
+      if (!wasPressed) {
+        // Wake the backlight immediately upon finger contact and consume this initial wake tap
+        wokeOnThisTouch = (is_dimmed || is_off);
+        wakeScreenIfNeeded();
+      } else {
+        lastUserActivityMs = millis();
+      }
+
       uint8_t x_h = Wire.read();
       uint8_t x_l = Wire.read();
       uint8_t y_h = Wire.read();
@@ -282,14 +284,6 @@ void my_touchpad_read(lv_indev_drv_t *indev_driver, lv_indev_data_t *data) {
       int16_t final_y = 320 - raw_x;
 
       if (final_x >= 0 && final_x < 480 && final_y >= 0 && final_y < 320) {
-        if (!wasPressed) {
-          // If the screen was dimmed or off, wake it first and consume this initial wake touch
-          wokeOnThisTouch = (is_dimmed || is_off);
-          wakeScreenIfNeeded(true);
-        } else {
-          lastUserActivityMs = millis();
-        }
-
         data->point.x = final_x;
         data->point.y = final_y;
         data->state   = LV_INDEV_STATE_PR;
@@ -315,6 +309,14 @@ void my_touchpad_read(lv_indev_drv_t *indev_driver, lv_indev_data_t *data) {
   }
 }
 
+// Keep touch polling and web requests responsive during network fetch loops
+void pollTouchAndYield() {
+  lv_tick_inc(30);
+  lv_timer_handler();
+  server.handleClient();
+  delay(1);
+}
+
 void renderScreenNow() {
   lv_obj_invalidate(lv_scr_act());
   lv_tick_inc(20);
@@ -322,7 +324,7 @@ void renderScreenNow() {
 }
 
 void showOverlay(const String& title, const String& body) {
-  wakeScreenIfNeeded(false);
+  wakeScreenIfNeeded();
   lv_label_set_text(lbl_overlay_title, title.c_str());
   lv_label_set_text(lbl_overlay_body, body.c_str());
   lv_obj_clear_flag(overlay_box, LV_OBJ_FLAG_HIDDEN);
@@ -546,7 +548,7 @@ void handleSave() {
 }
 
 void enterConfigMode() {
-  wakeScreenIfNeeded(false);
+  wakeScreenIfNeeded();
   Serial.println("[CFG] Scanning Wi-Fi networks...");
   showOverlay("SETUP MODE", "Scanning nearby Wi-Fi networks...\nPlease wait...");
 
@@ -614,7 +616,7 @@ bool fetchYahooQuote(QuoteData &q) {
 
   String url = "https://query1.finance.yahoo.com/v8/finance/chart/" + encodedSym + "?interval=5m&range=1d";
   http.setUserAgent("Mozilla/5.0");
-  http.setTimeout(8000);
+  http.setTimeout(3500);
 
   if (!http.begin(client, url)) {
     return false;
@@ -968,17 +970,15 @@ void refreshAllQuotes() {
   }
 
   for (int i = 0; i < 2; i++) {
+    pollTouchAndYield();
     fetchYahooQuote(idxQuotes[i]);
-    server.handleClient();
-    lv_tick_inc(5);
-    lv_timer_handler();
+    pollTouchAndYield();
   }
 
   for (int i = 0; i < watchCount; i++) {
+    pollTouchAndYield();
     fetchYahooQuote(watchQuotes[i]);
-    server.handleClient();
-    lv_tick_inc(5);
-    lv_timer_handler();
+    pollTouchAndYield();
   }
 
   renderCurrentDashboardPage();
@@ -1084,7 +1084,7 @@ void setup() {
 }
 
 void loop() {
-  lv_tick_inc(5);
+  lv_tick_inc(30);
   lv_timer_handler();
   server.handleClient();
 
@@ -1110,7 +1110,7 @@ void loop() {
   // - Short press (< 3s) on release: Wake screen / advance to next page
   // - Long hold (>= 3s): Enter Wi-Fi Setup Mode
   if (isConfigTriggerHeld()) {
-    wakeScreenIfNeeded(true);
+    wakeScreenIfNeeded();
     if (holdStartMs == 0) {
       holdStartMs = millis();
       configTriggeredThisPress = false;
