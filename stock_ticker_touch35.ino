@@ -48,9 +48,9 @@ String scannedSsidOptions = "";
 const uint8_t BRIGHTNESS_FULL = 255;
 const uint8_t BRIGHTNESS_DIM  = 20;
 
-unsigned long lastUserActivityMs = 0;
-bool is_dimmed = false;
-bool is_off    = false;
+volatile unsigned long lastUserActivityMs = 0;
+volatile bool is_dimmed = false;
+volatile bool is_off    = false;
 
 // ================= MEMORY-SAFE LVGL BUFFERS (480x320 WROOM) =================
 static const uint32_t screenWidth  = 480;
@@ -94,14 +94,15 @@ lv_obj_t *overlay_box;
 lv_obj_t *lbl_overlay_title;
 lv_obj_t *lbl_overlay_body;
 
-unsigned long holdStartMs             = 0;
-bool configTriggeredThisPress         = false;
-unsigned long lastPollMs              = 0;
-unsigned long lastCycleMs             = 0;
-bool firstPollDone                    = false;
-bool manualPageStepRequested          = false;
-bool setupModeRequested               = false;
-int currentPage                       = 0;
+unsigned long holdStartMs              = 0;
+bool configTriggeredThisPress          = false;
+unsigned long lastCycleMs              = 0;
+volatile bool firstPollDone            = false;
+volatile bool manualPageStepRequested  = false;
+volatile bool setupModeRequested       = false;
+volatile bool quotesReadyToRender      = false;
+volatile bool pauseBackgroundFetch     = false;
+int currentPage                        = 0;
 
 struct QuoteData {
   String symbol;
@@ -116,9 +117,19 @@ struct QuoteData {
   int pointCount = 0;
 };
 
+// Active display buffers (read by Core 1 UI) & staging buffers (written by Core 0 network task)
 QuoteData idxQuotes[2];
 QuoteData watchQuotes[MAX_WATCH];
+QuoteData stagedIdxQuotes[2];
+QuoteData stagedWatchQuotes[MAX_WATCH];
 int watchCount = 0;
+
+// Persistent global Y-arrays for LVGL sparkline charts (never stack-allocated)
+lv_coord_t idxChartPoints[2][QuoteData::MAX_PTS];
+lv_coord_t watchChartPoints[ROWS_PER_PAGE][QuoteData::MAX_PTS];
+
+SemaphoreHandle_t quoteMutex = NULL;
+TaskHandle_t fetchTaskHandle = NULL;
 
 // ================= BACKLIGHT & TIMEOUT HELPERS =================
 void set_brightness(uint8_t b) {
@@ -159,7 +170,6 @@ void handle_screen_timeout() {
   unsigned long dimLimitMs = (cfg_dim_sec > 0) ? ((unsigned long)cfg_dim_sec * 1000UL) : 0;
   unsigned long offLimitMs = (cfg_off_sec > 0) ? ((unsigned long)cfg_off_sec * 1000UL) : 0;
 
-  // Ensure off timeout is never shorter than dim timeout if both are enabled
   if (dimLimitMs > 0 && offLimitMs > 0 && offLimitMs <= dimLimitMs) {
     offLimitMs = dimLimitMs + 30000UL;
   }
@@ -204,6 +214,66 @@ void handle_screen_timeout() {
   }
 }
 
+// ================= DIRECT I2C TOUCH POLLING (NON-BLOCKING) =================
+void pollTouchDirect() {
+  static bool wasPressed      = false;
+  static bool wokeOnThisTouch = false;
+  static int16_t lastX        = 0;
+  static int16_t lastY        = 0;
+
+  Wire.beginTransmission(0x38);
+  Wire.write(0x02);
+  if (Wire.endTransmission() != 0) return;
+
+  uint8_t readBytes = Wire.requestFrom(0x38, (uint8_t)5);
+  if (readBytes == 5) {
+    uint8_t touch_count = Wire.read();
+
+    if (touch_count > 0 && touch_count <= 2) {
+      if (!wasPressed) {
+        wokeOnThisTouch = (is_dimmed || is_off);
+        wakeScreenIfNeeded();
+      } else {
+        lastUserActivityMs = millis();
+      }
+
+      uint8_t x_h = Wire.read();
+      uint8_t x_l = Wire.read();
+      uint8_t y_h = Wire.read();
+      uint8_t y_l = Wire.read();
+
+      int16_t raw_x = ((x_h & 0x0f) << 8) | x_l;
+      int16_t raw_y = ((y_h & 0x0f) << 8) | y_l;
+
+      int16_t final_x = raw_y;
+      int16_t final_y = 320 - raw_x;
+
+      if (final_x >= 0 && final_x < 480 && final_y >= 0 && final_y < 320) {
+        wasPressed = true;
+        lastX      = final_x;
+        lastY      = final_y;
+        return;
+      }
+    }
+  }
+
+  if (wasPressed) {
+    wasPressed = false;
+    if (!wokeOnThisTouch && lastY <= 48) {
+      if (lastX >= 402) {
+        manualPageStepRequested = true;
+      } else if (lastX >= 324 && lastX < 402) {
+        setupModeRequested = true;
+      }
+    }
+    wokeOnThisTouch = false;
+  }
+}
+
+void my_touchpad_read(lv_indev_drv_t *indev_driver, lv_indev_data_t *data) {
+  data->state = LV_INDEV_STATE_REL;
+}
+
 // ================= NUMBER FORMATTING WITH COMMAS =================
 String formatWithCommas(double val, bool dollarPrefix) {
   char raw[32];
@@ -239,82 +309,12 @@ String formatChangePair(double valChg, double pctChg, bool dollarPrefix) {
   return String(fullBuf);
 }
 
-// ================= LVGL DISPLAY & TOUCHPAD DRIVERS =================
+// ================= LVGL DISPLAY DRIVER =================
 void my_disp_flush(lv_disp_drv_t *d, const lv_area_t *a, lv_color_t *c) {
   uint32_t w = (a->x2 - a->x1 + 1);
   uint32_t h = (a->y2 - a->y1 + 1);
   gfx->draw16bitRGBBitmap(a->x1, a->y1, (uint16_t *)&c->full, w, h);
   lv_disp_flush_ready(d);
-}
-
-void my_touchpad_read(lv_indev_drv_t *indev_driver, lv_indev_data_t *data) {
-  static bool wasPressed      = false;
-  static bool wokeOnThisTouch = false;
-  static int16_t lastX        = 0;
-  static int16_t lastY        = 0;
-
-  data->state = LV_INDEV_STATE_REL;
-
-  Wire.beginTransmission(0x38);
-  Wire.write(0x02);
-  if (Wire.endTransmission() != 0) return;
-
-  uint8_t readBytes = Wire.requestFrom(0x38, (uint8_t)5);
-  if (readBytes == 5) {
-    uint8_t touch_count = Wire.read();
-
-    if (touch_count > 0 && touch_count <= 2) {
-      if (!wasPressed) {
-        // Wake the backlight immediately upon finger contact and consume this initial wake tap
-        wokeOnThisTouch = (is_dimmed || is_off);
-        wakeScreenIfNeeded();
-      } else {
-        lastUserActivityMs = millis();
-      }
-
-      uint8_t x_h = Wire.read();
-      uint8_t x_l = Wire.read();
-      uint8_t y_h = Wire.read();
-      uint8_t y_l = Wire.read();
-
-      int16_t raw_x = ((x_h & 0x0f) << 8) | x_l;
-      int16_t raw_y = ((y_h & 0x0f) << 8) | y_l;
-
-      int16_t final_x = raw_y;
-      int16_t final_y = 320 - raw_x;
-
-      if (final_x >= 0 && final_x < 480 && final_y >= 0 && final_y < 320) {
-        data->point.x = final_x;
-        data->point.y = final_y;
-        data->state   = LV_INDEV_STATE_PR;
-        wasPressed    = true;
-        lastX         = final_x;
-        lastY         = final_y;
-        return;
-      }
-    }
-  }
-
-  // Finger lifted: trigger button actions only if screen was already awake when tapped
-  if (wasPressed) {
-    wasPressed = false;
-    if (!wokeOnThisTouch && lastY <= 48) {
-      if (lastX >= 402) {
-        manualPageStepRequested = true;
-      } else if (lastX >= 324 && lastX < 402) {
-        setupModeRequested = true;
-      }
-    }
-    wokeOnThisTouch = false;
-  }
-}
-
-// Keep touch polling and web requests responsive during network fetch loops
-void pollTouchAndYield() {
-  lv_tick_inc(30);
-  lv_timer_handler();
-  server.handleClient();
-  delay(1);
 }
 
 void renderScreenNow() {
@@ -548,6 +548,7 @@ void handleSave() {
 }
 
 void enterConfigMode() {
+  pauseBackgroundFetch = true;
   wakeScreenIfNeeded();
   Serial.println("[CFG] Scanning Wi-Fi networks...");
   showOverlay("SETUP MODE", "Scanning nearby Wi-Fi networks...\nPlease wait...");
@@ -588,7 +589,7 @@ void enterConfigMode() {
   }
 }
 
-// ================= YAHOO FINANCE DATA FETCHER =================
+// ================= YAHOO FINANCE DATA FETCHER (RUNS ON CORE 0) =================
 void parseWatchSymbols() {
   watchCount = 0;
   int start = 0;
@@ -599,6 +600,8 @@ void parseWatchSymbols() {
     if (token.length() > 0) {
       watchQuotes[watchCount].symbol = token;
       watchQuotes[watchCount].label  = token;
+      stagedWatchQuotes[watchCount].symbol = token;
+      stagedWatchQuotes[watchCount].label  = token;
       watchCount++;
     }
     if (comma == -1) break;
@@ -607,6 +610,10 @@ void parseWatchSymbols() {
 }
 
 bool fetchYahooQuote(QuoteData &q) {
+  if (WiFi.status() != WL_CONNECTED || pauseBackgroundFetch) {
+    return false;
+  }
+
   WiFiClientSecure client;
   client.setInsecure();
 
@@ -616,7 +623,7 @@ bool fetchYahooQuote(QuoteData &q) {
 
   String url = "https://query1.finance.yahoo.com/v8/finance/chart/" + encodedSym + "?interval=5m&range=1d";
   http.setUserAgent("Mozilla/5.0");
-  http.setTimeout(3500);
+  http.setTimeout(5000);
 
   if (!http.begin(client, url)) {
     return false;
@@ -700,6 +707,47 @@ bool fetchYahooQuote(QuoteData &q) {
   return q.valid;
 }
 
+void quoteFetchTask(void *pvParameters) {
+  for (;;) {
+    if (!pauseBackgroundFetch && WiFi.status() == WL_CONNECTED) {
+      unsigned long cycleStart = millis();
+
+      for (int i = 0; i < 2; i++) {
+        if (pauseBackgroundFetch) break;
+        fetchYahooQuote(stagedIdxQuotes[i]);
+        vTaskDelay(pdMS_TO_TICKS(20));
+      }
+
+      for (int i = 0; i < watchCount; i++) {
+        if (pauseBackgroundFetch) break;
+        fetchYahooQuote(stagedWatchQuotes[i]);
+        vTaskDelay(pdMS_TO_TICKS(20));
+      }
+
+      if (!pauseBackgroundFetch && quoteMutex != NULL) {
+        if (xSemaphoreTake(quoteMutex, pdMS_TO_TICKS(200)) == pdTRUE) {
+          for (int i = 0; i < 2; i++) {
+            idxQuotes[i] = stagedIdxQuotes[i];
+          }
+          for (int i = 0; i < watchCount; i++) {
+            watchQuotes[i] = stagedWatchQuotes[i];
+          }
+          quotesReadyToRender = true;
+          firstPollDone       = true;
+          xSemaphoreGive(quoteMutex);
+        }
+      }
+
+      unsigned long elapsed = millis() - cycleStart;
+      unsigned long targetInterval = (unsigned long)cfg_refresh * 1000UL;
+      unsigned long waitMs = (elapsed < targetInterval) ? (targetInterval - elapsed) : 1000UL;
+      vTaskDelay(pdMS_TO_TICKS(waitMs));
+    } else {
+      vTaskDelay(pdMS_TO_TICKS(200));
+    }
+  }
+}
+
 // ================= MARKET STATUS HELPER =================
 String getMarketStatusLabel(const struct tm &t) {
   if (t.tm_wday == 0 || t.tm_wday == 6) {
@@ -761,7 +809,7 @@ void setup_ui() {
   lv_obj_set_style_text_font(lbl_header_ip, &lv_font_montserrat_12, 0);
   lv_obj_set_pos(lbl_header_ip, 156, 12);
 
-  // Visual touch buttons aligned to direct hit-zones in my_touchpad_read():
+  // Visual touch buttons aligned to direct hit-zones in pollTouchDirect():
   // SETUP zone: x = 324..401, y = 0..48
   // NEXT zone:  x = 402..479, y = 0..48
   lv_obj_t *btn_setup = lv_btn_create(scr);
@@ -892,17 +940,34 @@ void setup_ui() {
   lv_obj_align(lbl_overlay_body, LV_ALIGN_CENTER, 0, 12);
 }
 
-void applySeriesPoints(lv_obj_t *chart, lv_chart_series_t *ser, QuoteData &q) {
-  if (q.pointCount < 2) return;
+void applySeriesPoints(lv_obj_t *chart, lv_chart_series_t *ser, const QuoteData &q, lv_coord_t *persistentBuf) {
+  int count = constrain(q.pointCount, 0, QuoteData::MAX_PTS);
+  if (count < 2) return;
+
+  for (int i = 0; i < count; i++) {
+    persistentBuf[i] = constrain(q.points[i], 0, 100);
+  }
+
   lv_color_t trendCol = (q.valChange >= 0.0) ? COL_GAIN : COL_LOSS;
   lv_chart_set_series_color(chart, ser, trendCol);
-  lv_chart_set_point_count(chart, q.pointCount);
-  lv_chart_set_ext_y_array(chart, ser, q.points);
+  lv_chart_set_point_count(chart, count);
+  lv_chart_set_ext_y_array(chart, ser, persistentBuf);
   lv_chart_refresh(chart);
   lv_obj_invalidate(chart);
 }
 
 void renderCurrentDashboardPage() {
+  struct tm timeinfo;
+  if (getLocalTime(&timeinfo, 20)) {
+    char headerBuf[40];
+    int h12 = timeinfo.tm_hour % 12;
+    if (h12 == 0) h12 = 12;
+    String status = getMarketStatusLabel(timeinfo);
+    snprintf(headerBuf, sizeof(headerBuf), "%s %d:%02d %s",
+             status.c_str(), h12, timeinfo.tm_min, (timeinfo.tm_hour >= 12) ? "PM" : "AM");
+    lv_label_set_text(lbl_header_status, headerBuf);
+  }
+
   int totalPages = getTotalPages();
   if (currentPage >= totalPages || currentPage < 0) {
     currentPage = 0;
@@ -914,16 +979,32 @@ void renderCurrentDashboardPage() {
            modeTag, currentPage + 1, totalPages, WiFi.localIP().toString().c_str());
   lv_label_set_text(lbl_header_ip, rightHeader);
 
+  QuoteData localIdx[2];
+  QuoteData localWatch[MAX_WATCH];
+  bool copied = false;
+
+  if (quoteMutex != NULL && xSemaphoreTake(quoteMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+    localIdx[0] = idxQuotes[0];
+    localIdx[1] = idxQuotes[1];
+    for (int i = 0; i < watchCount; i++) {
+      localWatch[i] = watchQuotes[i];
+    }
+    copied = true;
+    xSemaphoreGive(quoteMutex);
+  }
+
+  if (!copied) return;
+
   for (int i = 0; i < 2; i++) {
-    if (idxQuotes[i].valid) {
-      String priceStr = formatWithCommas(idxQuotes[i].price, false);
-      String chgStr   = formatChangePair(idxQuotes[i].valChange, idxQuotes[i].pctChange, false);
-      lv_color_t chgCol = (idxQuotes[i].valChange >= 0.0) ? COL_GAIN : COL_LOSS;
+    if (localIdx[i].valid) {
+      String priceStr = formatWithCommas(localIdx[i].price, false);
+      String chgStr   = formatChangePair(localIdx[i].valChange, localIdx[i].pctChange, false);
+      lv_color_t chgCol = (localIdx[i].valChange >= 0.0) ? COL_GAIN : COL_LOSS;
 
       lv_label_set_text(lbl_idx_price[i], priceStr.c_str());
       lv_label_set_text(lbl_idx_chg[i], chgStr.c_str());
       lv_obj_set_style_text_color(lbl_idx_chg[i], chgCol, 0);
-      applySeriesPoints(chart_idx[i], ser_idx[i], idxQuotes[i]);
+      applySeriesPoints(chart_idx[i], ser_idx[i], localIdx[i], idxChartPoints[i]);
     }
   }
 
@@ -932,17 +1013,17 @@ void renderCurrentDashboardPage() {
     int stockIdx = startIdx + row;
     if (stockIdx < watchCount) {
       lv_obj_clear_flag(row_watch[row], LV_OBJ_FLAG_HIDDEN);
-      lv_label_set_text(lbl_watch_sym[row], watchQuotes[stockIdx].label.c_str());
+      lv_label_set_text(lbl_watch_sym[row], localWatch[stockIdx].label.c_str());
 
-      if (watchQuotes[stockIdx].valid) {
-        String priceStr = formatWithCommas(watchQuotes[stockIdx].price, true);
-        String chgStr   = formatChangePair(watchQuotes[stockIdx].valChange, watchQuotes[stockIdx].pctChange, true);
-        lv_color_t chgCol = (watchQuotes[stockIdx].valChange >= 0.0) ? COL_GAIN : COL_LOSS;
+      if (localWatch[stockIdx].valid) {
+        String priceStr = formatWithCommas(localWatch[stockIdx].price, true);
+        String chgStr   = formatChangePair(localWatch[stockIdx].valChange, localWatch[stockIdx].pctChange, true);
+        lv_color_t chgCol = (localWatch[stockIdx].valChange >= 0.0) ? COL_GAIN : COL_LOSS;
 
         lv_label_set_text(lbl_watch_price[row], priceStr.c_str());
         lv_label_set_text(lbl_watch_chg[row], chgStr.c_str());
         lv_obj_set_style_text_color(lbl_watch_chg[row], chgCol, 0);
-        applySeriesPoints(chart_watch[row], ser_watch[row], watchQuotes[stockIdx]);
+        applySeriesPoints(chart_watch[row], ser_watch[row], localWatch[stockIdx], watchChartPoints[row]);
       } else {
         lv_label_set_text(lbl_watch_price[row], "ERR");
         lv_label_set_text(lbl_watch_chg[row], "--");
@@ -957,38 +1038,11 @@ void renderCurrentDashboardPage() {
   renderScreenNow();
 }
 
-void refreshAllQuotes() {
-  struct tm timeinfo;
-  if (getLocalTime(&timeinfo, 100)) {
-    char headerBuf[40];
-    int h12 = timeinfo.tm_hour % 12;
-    if (h12 == 0) h12 = 12;
-    String status = getMarketStatusLabel(timeinfo);
-    snprintf(headerBuf, sizeof(headerBuf), "%s %d:%02d %s",
-             status.c_str(), h12, timeinfo.tm_min, (timeinfo.tm_hour >= 12) ? "PM" : "AM");
-    lv_label_set_text(lbl_header_status, headerBuf);
-  }
-
-  for (int i = 0; i < 2; i++) {
-    pollTouchAndYield();
-    fetchYahooQuote(idxQuotes[i]);
-    pollTouchAndYield();
-  }
-
-  for (int i = 0; i < watchCount; i++) {
-    pollTouchAndYield();
-    fetchYahooQuote(watchQuotes[i]);
-    pollTouchAndYield();
-  }
-
-  renderCurrentDashboardPage();
-}
-
 // ================= SETUP & LOOP =================
 void setup() {
   Serial.begin(115200);
   delay(1000);
-  Serial.println("\n--- BOOTING TOUCH 3.5 STOCK TICKER ---");
+  Serial.println("\n--- BOOTING TOUCH 3.5 STOCK TICKER (DUAL-CORE) ---");
   pinMode(CONFIG_BTN, INPUT_PULLUP);
 
   // 1. Load saved settings from NVS (Preferences)
@@ -1003,10 +1057,16 @@ void setup() {
   cfg_off_sec   = prefs.getInt("off_sec", 300);
   prefs.end();
 
-  idxQuotes[0].symbol = "^DJI";
-  idxQuotes[0].label  = "DJI";
-  idxQuotes[1].symbol = "^IXIC";
-  idxQuotes[1].label  = "NASDAQ";
+  idxQuotes[0].symbol       = "^DJI";
+  idxQuotes[0].label        = "DJI";
+  stagedIdxQuotes[0].symbol = "^DJI";
+  stagedIdxQuotes[0].label  = "DJI";
+
+  idxQuotes[1].symbol       = "^IXIC";
+  idxQuotes[1].label        = "NASDAQ";
+  stagedIdxQuotes[1].symbol = "^IXIC";
+  stagedIdxQuotes[1].label  = "NASDAQ";
+
   parseWatchSymbols();
 
   // 2. HARDWARE (I2C & TCA9554)
@@ -1076,19 +1136,37 @@ void setup() {
   server.on("/save", HTTP_POST, handleSave);
   server.begin();
 
-  refreshAllQuotes();
-  lastPollMs         = millis();
+  // 7. Create mutex & launch Yahoo Finance HTTPS fetch worker on Core 0
+  quoteMutex = xSemaphoreCreateMutex();
+  xTaskCreatePinnedToCore(
+    quoteFetchTask,
+    "QuoteFetchTask",
+    10240,
+    NULL,
+    1,
+    &fetchTaskHandle,
+    0
+  );
+
   lastCycleMs        = millis();
   lastUserActivityMs = millis();
-  firstPollDone      = true;
 }
 
 void loop() {
-  lv_tick_inc(30);
+  // Poll FT6336 touch directly over I2C on every 5ms loop tick (zero network blocking)
+  pollTouchDirect();
+
+  lv_tick_inc(5);
   lv_timer_handler();
   server.handleClient();
 
   handle_screen_timeout();
+
+  // Render fresh quotes whenever Core 0 completes a batch
+  if (quotesReadyToRender) {
+    quotesReadyToRender = false;
+    renderCurrentDashboardPage();
+  }
 
   // On-screen SETUP button tapped
   if (setupModeRequested) {
@@ -1138,12 +1216,6 @@ void loop() {
       advanceToNextPage();
       renderCurrentDashboardPage();
     }
-  }
-
-  // Refresh quotes on configured interval
-  if (firstPollDone && (millis() - lastPollMs >= (unsigned long)cfg_refresh * 1000UL)) {
-    lastPollMs = millis();
-    refreshAllQuotes();
   }
 
   delay(5);
